@@ -945,6 +945,14 @@ def apply_api_update_debounce(
         ):
             continue
 
+        existing_reset = existing.get("reset")
+        if existing_reset is not None and existing_reset < reset_datetime:
+            # The tracked value still belongs to the previous period: this API refresh
+            # is the first update since the reset, before any minute integration has
+            # rolled it over. Bound against zero so lagging API data can't carry the
+            # previous period's total into the new one.
+            existing_usage = 0.0
+
         if is_in_reset_debounce_window(
             timestamp,
             reset_datetime,
