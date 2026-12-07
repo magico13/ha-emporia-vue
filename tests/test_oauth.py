@@ -1,5 +1,6 @@
 """Browser login tests using Home Assistant's native OAuth flow manager."""
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import jwt
@@ -23,6 +24,7 @@ from custom_components.emporia_vue.const import (
     AUTH_METHOD_APPLE,
     AUTH_METHOD_GOOGLE,
     AUTH_METHOD_TOKENS,
+    CONF_DEVICE_GIDS,
     CONF_OAUTH_PROVIDER,
     DOMAIN,
 )
@@ -45,6 +47,9 @@ OPTIONS = {
 }
 
 
+DEVICE = SimpleNamespace(device_gid=1001, device_name="Main panel", parent_device_gid=None)
+
+
 @pytest.fixture
 def validate():
     """Mock only Emporia's network login, preserving the actual HA flow."""
@@ -56,7 +61,24 @@ def validate():
         "custom_components.emporia_vue.config_flow.validate_input",
         side_effect=validated,
     ) as mock:
-        yield mock
+
+        async def with_devices(data):
+            return await mock(data), [DEVICE]
+
+        with patch(
+            "custom_components.emporia_vue.config_flow.validate_input_with_devices",
+            side_effect=with_devices,
+        ):
+            yield mock
+
+
+async def select_devices(hass, result):
+    """Complete the device selection step that follows a successful login."""
+    assert result["type"] == FlowResultType.FORM
+    assert result["step_id"] == "devices"
+    return await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_DEVICE_GIDS: ["1001"]}
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -114,8 +136,9 @@ async def test_native_browser_login(hass, aioclient_mock, validate, provider, id
     aioclient_mock.post(
         "https://auth.emporiaenergy.com/oauth2/token", json=dict(TOKENS)
     )
-    created = await finish(hass, result)
+    created = await select_devices(hass, await finish(hass, result))
     assert created["type"] == FlowResultType.CREATE_ENTRY
+    assert created["data"][CONF_DEVICE_GIDS] == ["1001"]
     assert created["data"][AUTH_METHOD] == AUTH_METHOD_TOKENS
     assert created["data"][CONF_OAUTH_PROVIDER] == provider
     assert "token" not in created["data"]
@@ -277,7 +300,9 @@ async def test_existing_login_submission(hass, validate, method):
     else:
         data.update(email="user@example.com", password="test-password")
     result = await hass.config_entries.flow.async_configure(result["flow_id"], data)
+    result = await select_devices(hass, result)
     assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_DEVICE_GIDS] == ["1001"]
     assert result["data"][AUTH_METHOD] == method
     assert CONF_OAUTH_PROVIDER not in result["data"]
     await hass.async_block_till_done()
