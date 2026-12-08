@@ -672,11 +672,15 @@ async def parse_flattened_usage_data(
                     scale == Scale.MONTH.value,
                 )
 
-            # Fix the usage if we got None
-            # Use the last value if we have it, otherwise use zero
-            fixed_usage: float = channel.usage if channel else 0.0
-            if fixed_usage is None:
+            # A missing sample or usage: null is not the same as 0. Use the last
+            # numeric reading if we have one; otherwise skip the channel so we do
+            # not create a stuck 0.0 W entity (MainsFromGrid / MainsToGrid on a
+            # Vue without solar are present in the API with usage null).
+            raw_usage = channel.usage if channel is not None else None
+            if raw_usage is None:
                 fixed_usage = handle_none_usage(scale, identifier)
+                if fixed_usage is None:
+                    continue
                 _LOGGER.info(
                     "Got None usage for device %s channel %s scale %s and timestamp %s. "
                     "Instead using a value of %s",
@@ -686,6 +690,8 @@ async def parse_flattened_usage_data(
                     local_time.isoformat(),
                     fixed_usage,
                 )
+            else:
+                fixed_usage = raw_usage
 
             bidirectional = "bidirectional" in info_channel.type.lower()
             is_solar = info_channel.channel_type_gid == 13
@@ -711,6 +717,9 @@ async def parse_flattened_usage_data(
         )
         channels_were_added = False
         for channel in unused_data.values():
+            if channel.usage is None:
+                # Never reported: do not invent a device channel (or an entity).
+                continue
             channels_were_added |= await handle_special_channels_for_device(channel)
             # we'll also need to register these entities I think. They might show up
             # automatically on the first run When we're done handling the unused data
@@ -893,21 +902,22 @@ def determine_reset_datetime(
     return reset_datetime
 
 
-def handle_none_usage(scale: str, identifier: str):
-    """Handle the case of the usage being None by using the previous value or zero."""
-    if (
-        scale is Scale.MINUTE.value
-        and identifier in LAST_MINUTE_DATA
-        and "usage" in LAST_MINUTE_DATA[identifier]
-    ):
-        return LAST_MINUTE_DATA[identifier]["usage"]
-    if (
-        scale is Scale.DAY.value
-        and identifier in LAST_DAY_DATA
-        and "usage" in LAST_DAY_DATA[identifier]
-    ):
-        return LAST_DAY_DATA[identifier]["usage"]
-    return 0
+def handle_none_usage(scale: str, identifier: str) -> float | None:
+    """Return the last numeric reading for this channel, or None if it never reported.
+
+    Used to be ``0`` when nothing had been seen, which created 0.0 W entities for
+    channels the API includes with ``usage: null`` (notably MainsFromGrid / MainsToGrid
+    on a Vue that has no solar).
+    """
+    previous_by_scale = {
+        Scale.MINUTE.value: LAST_MINUTE_DATA,
+        Scale.DAY.value: LAST_DAY_DATA,
+        Scale.MONTH.value: LAST_MONTH_DATA,
+    }
+    previous = previous_by_scale.get(scale, {}).get(identifier)
+    if previous is not None and previous.get("usage") is not None:
+        return previous["usage"]
+    return None
 
 
 def apply_api_update_debounce(

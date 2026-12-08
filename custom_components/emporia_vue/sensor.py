@@ -39,23 +39,18 @@ async def async_setup_entry(
 
     _LOGGER.info(hass.data[DOMAIN][config_entry.entry_id])
 
-    if coordinator_1min:
-        async_add_entities(
-            CurrentVuePowerSensor(coordinator_1min, identifier)
-            for _, identifier in enumerate(coordinator_1min.data)
-        )
-
-    if coordinator_1mon:
-        async_add_entities(
-            CurrentVuePowerSensor(coordinator_1mon, identifier)
-            for _, identifier in enumerate(coordinator_1mon.data)
-        )
-
-    if coordinator_day_sensor:
-        async_add_entities(
-            CurrentVuePowerSensor(coordinator_day_sensor, identifier)
-            for _, identifier in enumerate(coordinator_day_sensor.data)
-        )
+    # Track identifiers already turned into entities so a channel that starts
+    # reporting after setup (for example MainsFromGrid once solar is added) can
+    # be created later, without recreating the ones from the first refresh.
+    known_ids: set[str] = set()
+    for coordinator in (coordinator_1min, coordinator_1mon, coordinator_day_sensor):
+        if coordinator:
+            _add_power_sensors(coordinator, async_add_entities, known_ids)
+            coordinator.async_add_listener(
+                lambda coord=coordinator: _add_power_sensors(
+                    coord, async_add_entities, known_ids
+                )
+            )
 
     retry_update_methods: dict[str, TolerantUpdateMethod] = hass.data[DOMAIN][
         config_entry.entry_id
@@ -82,6 +77,25 @@ async def async_setup_entry(
             for gid in coordinator_device_status.data
             if int(gid) in device_information and device_information[int(gid)].ev_charger
         )
+
+
+def _add_power_sensors(
+    coordinator,
+    async_add_entities: AddEntitiesCallback,
+    known_ids: set[str],
+) -> None:
+    """Create power/energy sensors for any new channel identifiers in coordinator data."""
+    if not coordinator.data:
+        return
+    new_ids = [
+        identifier for identifier in coordinator.data if identifier not in known_ids
+    ]
+    if not new_ids:
+        return
+    known_ids.update(new_ids)
+    async_add_entities(
+        CurrentVuePowerSensor(coordinator, identifier) for identifier in new_ids
+    )
 
 
 class CurrentVuePowerSensor(CoordinatorEntity, SensorEntity):  # type: ignore
