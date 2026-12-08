@@ -261,7 +261,7 @@ class EmporiaApiRetrySensor(EmporiaUpdateTelemetrySensor):
     def native_value(self) -> int:
         """Return total retries across enabled telemetry coordinators."""
         return sum(
-            update_method.total_failures
+            update_method.total_retries
             for update_method in self._update_methods.values()
         )
 
@@ -275,7 +275,11 @@ class EmporiaApiRetrySensor(EmporiaUpdateTelemetrySensor):
         ]
         return {
             "retry_totals": {
-                name: update_method.total_failures
+                name: update_method.total_retries
+                for name, update_method in self._update_methods.items()
+            },
+            "null_usage_retries": {
+                name: update_method.data_retries
                 for name, update_method in self._update_methods.items()
             },
             "consecutive_retries": {

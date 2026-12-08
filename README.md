@@ -50,9 +50,10 @@ Configuration is done directly in the Home Assistant UI, no manual config file e
 The integration creates two diagnostic sensors for monitoring Emporia cloud
 reliability:
 
-- **Emporia API Retries** counts recoverable update failures since the
-  integration was loaded. Its attributes break out total and consecutive
-  retries for minute, daily, and monthly telemetry.
+- **Emporia API Retries** counts recoverable update failures and re-requests
+  for channels that came back with no usage. Its attributes break out total
+  and consecutive retries for minute, daily, and monthly telemetry, plus
+  `null_usage_retries` for the missing-usage re-requests.
 - **Emporia API Latency** records the latest minute telemetry update duration
   in milliseconds. This is the end-to-end API update time because PyEmVue does
   not expose the underlying HTTP response's connection-only timing.
