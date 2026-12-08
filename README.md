@@ -45,6 +45,11 @@ Configuration is done directly in the Home Assistant UI, no manual config file e
 5. In the UI that opens, enter the email and password used for the Emporia App. If your account uses Google/Apple, see the [Google/Apple Accounts](#googleapple-accounts) section below.
 6. Done! You should now have a sensor for each "channel".
 
+A channel that has never reported a numeric usage does not get an entity, so it
+does not show up stuck at 0.0 W. MainsFromGrid and MainsToGrid on a Vue without
+solar are the usual case: the API includes them with `usage: null`. A reported
+0 is kept. If the channel starts reporting later, the entity is added then.
+
 ### API Diagnostics
 
 The integration creates two diagnostic sensors for monitoring Emporia cloud
