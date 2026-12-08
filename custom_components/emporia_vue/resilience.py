@@ -45,6 +45,7 @@ class TolerantUpdateMethod(Generic[_DataT]):
         self._tolerated_failures = tolerated_failures
         self._consecutive_failures = 0
         self._total_failures = 0
+        self._data_retries = 0
         self._last_failure: datetime | None = None
         self._last_attempt: datetime | None = None
         self._last_duration_ms: float | None = None
@@ -60,6 +61,21 @@ class TolerantUpdateMethod(Generic[_DataT]):
     def total_failures(self) -> int:
         """Return the total recoverable failures since initialization."""
         return self._total_failures
+
+    @property
+    def data_retries(self) -> int:
+        """Return how many times missing channel data was re-requested."""
+        return self._data_retries
+
+    @property
+    def total_retries(self) -> int:
+        """Return failed updates plus re-requests for missing channel data."""
+        return self._total_failures + self._data_retries
+
+    def record_retry(self) -> None:
+        """Count a re-request made inside a successful update (null channel usage)."""
+        self._data_retries += 1
+        self._notify_listeners()
 
     @property
     def last_failure(self) -> datetime | None:
