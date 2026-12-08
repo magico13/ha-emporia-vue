@@ -18,6 +18,14 @@ from pyemvue.auth import CLIENT_ID, USER_POOL, USER_POOL_URL
 from custom_components.emporia_vue import cognito_compat
 
 
+@pytest.fixture(autouse=True)
+def _fresh_shared_state():
+    """The shim shares one client and one JWKS per process; isolate the tests."""
+    cognito_compat.reset_shared_state()
+    yield
+    cognito_compat.reset_shared_state()
+
+
 @pytest.fixture
 def signed_tokens():
     """Create tokens signed by a test Cognito pool key."""
@@ -162,19 +170,24 @@ def test_password_token_without_hash(signed_tokens):
     assert client.verify_token(signed_tokens.sign(claims), "id_token", "id") == claims
 
 
-def test_patch_is_scoped_and_version_guarded(monkeypatch):
-    """Other Cognito consumers and future library versions remain untouched."""
+def test_patch_is_idempotent_and_verifier_is_version_guarded(
+    signed_tokens, monkeypatch
+):
+    """The speed shims always apply; the at_hash verifier only on the buggy release."""
     monkeypatch.setattr(pyemvue.auth, "Cognito", Cognito)
     monkeypatch.setattr(cognito_compat, "version", lambda _: "2025.1.0")
-    cognito_compat.apply_cognito_compat()
-    assert pyemvue.auth.Cognito is Cognito
-    monkeypatch.setattr(cognito_compat, "version", lambda _: "2024.5.1")
     cognito_compat.apply_cognito_compat()
     cognito_compat.apply_cognito_compat()
     assert pyemvue.auth.Cognito is cognito_compat.EmporiaCognito
     import pycognito
 
     assert pycognito.Cognito is Cognito
+    # A release without the bug falls back to the upstream verifier.
+    client = make_client(cognito_compat.EmporiaCognito, signed_tokens)
+    with pytest.raises(TypeError):
+        client.verify_tokens()
+    monkeypatch.setattr(cognito_compat, "version", lambda _: "2024.5.1")
+    client.verify_tokens()
 
 
 def test_pyemvue_login_and_refresh(signed_tokens, monkeypatch):
@@ -195,7 +208,11 @@ def test_pyemvue_login_and_refresh(signed_tokens, monkeypatch):
         "UserAttributes": [{"Name": "email", "Value": "user@example.com"}],
     }
     monkeypatch.setattr("pycognito.boto3.client", lambda *args, **kwargs: aws)
-    monkeypatch.setattr(Cognito, "get_keys", lambda self: {"keys": [signed_tokens.jwk]})
+    monkeypatch.setattr(
+        cognito_compat.EmporiaCognito,
+        "get_keys",
+        lambda self: {"keys": [signed_tokens.jwk]},
+    )
     customer = SimpleNamespace(email="user@example.com", customer_gid=123)
     monkeypatch.setattr(PyEmVue, "get_customer_details", lambda self: customer)
     vue = PyEmVue()
@@ -211,3 +228,45 @@ def test_pyemvue_login_and_refresh(signed_tokens, monkeypatch):
     refreshed = vue.auth.refresh_tokens()
     assert refreshed["refresh_token"] == "refresh"
     updater.assert_called_once_with(refreshed)
+
+
+def test_client_is_unsigned_shared_and_never_resolves_credentials(monkeypatch):
+    """No IMDS probe, short timeouts, and one client for every Cognito object."""
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("boto3 looked up AWS credentials (IMDS probe)")
+
+    monkeypatch.setattr("botocore.session.Session.get_credentials", forbidden)
+    first = cognito_compat.EmporiaCognito(USER_POOL, CLIENT_ID, username="a@b.c")
+    second = cognito_compat.EmporiaCognito(USER_POOL, CLIENT_ID, username="a@b.c")
+    config = first.client.meta.config
+    assert config.signature_version is cognito_compat.UNSIGNED
+    assert (config.connect_timeout, config.read_timeout) == (6.0, 10.0)
+    assert config.retries == {"total_max_attempts": 2, "mode": "standard"}
+    assert second.client is first.client
+
+
+def test_jwks_is_downloaded_once_for_all_clients(monkeypatch):
+    """Every Cognito object used to fetch its own copy (3-4 per login)."""
+    response = Mock()
+    response.json.return_value = {"keys": [{"kid": "k"}]}
+    get = Mock(return_value=response)
+    monkeypatch.setattr(cognito_compat.requests, "get", get)
+    clients = [
+        cognito_compat.EmporiaCognito(USER_POOL, CLIENT_ID, username="a@b.c")
+        for _ in range(3)
+    ]
+    assert [c.get_key("k") for c in clients] == [{"kid": "k"}] * 3
+    assert get.call_count == 1
+    assert get.call_args.kwargs["timeout"] == cognito_compat.JWKS_TIMEOUT
+
+
+def test_token_expiry_is_read_without_network(signed_tokens, monkeypatch):
+    """PyEmVue's per-request expiry check must not download the JWKS."""
+    monkeypatch.setattr(
+        "requests.get", Mock(side_effect=AssertionError("network used"))
+    )
+    cognito_compat.apply_cognito_compat()
+    auth = pyemvue.auth.Auth("https://example.invalid", username="a@b.c", password="p")
+    claims = auth._decode_token(signed_tokens.access_token)
+    assert claims["exp"] > time.time()

@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from functools import partial
 import logging
 import re
+import time
 from typing import Any
 
 import dateutil.relativedelta
@@ -24,7 +25,7 @@ from pyemvue.enums import Scale
 import requests
 import voluptuous as vol
 
-from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
+from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import (
@@ -148,8 +149,69 @@ async def async_login_vue(
     )
 
 
+CONNECT_RETRY_INITIAL_DELAY = 15
+CONNECT_RETRY_MAX_DELAY = 300
+LOADED_WAIT_TIMEOUT = 60
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up Emporia Vue from a config entry."""
+    """Set up Emporia Vue without holding up Home Assistant's startup.
+
+    Signing in to Emporia (Cognito), discovering devices and the first data refresh
+    are network round trips that used to run inside this call and keep the whole
+    bootstrap waiting (about 100 s on one install, minutes on others). They now run
+    in a background task tied to the config entry; the platforms are forwarded as
+    soon as the first data is in, so entities appear shortly after startup.
+    """
+    hass.data.setdefault(DOMAIN, {})
+    entry.async_create_background_task(
+        hass,
+        _async_connect_with_retry(hass, entry),
+        name=f"emporia_vue connect {entry.entry_id}",
+    )
+    return True
+
+
+async def _async_connect_with_retry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Connect, retrying with backoff; start re-auth if the credentials are bad."""
+    delay = CONNECT_RETRY_INITIAL_DELAY
+    while True:
+        try:
+            await _async_connect(hass, entry)
+            return
+        except ConfigEntryAuthFailed as err:
+            _LOGGER.error("Emporia Vue authentication failed: %s", err)
+            entry.async_start_reauth(hass)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            _LOGGER.warning(
+                "Emporia Vue is not ready (%s); retrying in %s s", err, delay
+            )
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, CONNECT_RETRY_MAX_DELAY)
+
+
+async def _async_first_refresh(coordinator: DataUpdateCoordinator) -> None:
+    """First refresh outside of config entry setup (so no ConfigEntryNotReady)."""
+    await coordinator.async_refresh()
+    if not coordinator.last_update_success:
+        raise ConfigEntryNotReady(
+            f"First refresh of {coordinator.name} failed: {coordinator.last_exception}"
+        )
+
+
+async def _async_wait_until_loaded(entry: ConfigEntry) -> None:
+    """Platforms can only be forwarded once Home Assistant marked the entry loaded."""
+    async with asyncio.timeout(LOADED_WAIT_TIMEOUT):
+        while entry.state is not ConfigEntryState.LOADED:
+            await asyncio.sleep(0.05)
+
+
+async def _async_connect(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Log in, discover devices, do the first refresh and set up the platforms."""
+    started = time.monotonic()
     global DEVICE_GIDS
     global DEVICE_INFORMATION
     global INVERT_SOLAR
@@ -169,6 +231,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
     try:
         result: bool = await async_login_vue(loop, vue, entry_data)
+        login_done = time.monotonic()
+        _LOGGER.info("Emporia Vue login took %.1f s", login_done - started)
         if not result:
             _LOGGER.error("Failed to login to Emporia Vue")
             raise ConfigEntryAuthFailed("Failed to login to Emporia Vue")
@@ -335,13 +399,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             coordinator_1min = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
+                config_entry=entry,
                 # Name of the data. For logging purposes.
                 name="minute telemetry",
                 update_method=minute_update_method,
                 # Polling interval. Will only be polled if there are subscribers.
                 update_interval=timedelta(minutes=1),
             )
-            await coordinator_1min.async_config_entry_first_refresh()
+            await _async_first_refresh(coordinator_1min)
             _LOGGER.debug("1min Update data: %s", coordinator_1min.data)
         coordinator_1mon = None
         if ENABLE_1MON not in entry_data or entry_data[ENABLE_1MON]:
@@ -356,13 +421,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             coordinator_1mon = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
+                config_entry=entry,
                 # Name of the data. For logging purposes.
                 name="monthly telemetry",
                 update_method=monthly_update_method,
                 # Polling interval. Will only be polled if there are subscribers.
                 update_interval=timedelta(minutes=1),
             )
-            await coordinator_1mon.async_config_entry_first_refresh()
+            await _async_first_refresh(coordinator_1mon)
             _LOGGER.debug("1mon Update data: %s", coordinator_1mon.data)
 
         coordinator_day_sensor = None
@@ -378,13 +444,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             coordinator_day_sensor = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
+                config_entry=entry,
                 # Name of the data. For logging purposes.
                 name="daily telemetry",
                 update_method=daily_update_method,
                 # Polling interval. Will only be polled if there are subscribers.
                 update_interval=timedelta(minutes=1),
             )
-            await coordinator_day_sensor.async_config_entry_first_refresh()
+            await _async_first_refresh(coordinator_day_sensor)
 
         # Check if any devices have outlets or chargers
         has_controllable_devices = any(
@@ -416,11 +483,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             coordinator_device_status = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
+                config_entry=entry,
                 name="device_status",
                 update_method=async_update_device_status,
                 update_interval=timedelta(minutes=1),
             )
-            await coordinator_device_status.async_config_entry_first_refresh()
+            await _async_first_refresh(coordinator_device_status)
 
         # Setup custom services
         async def handle_set_charger_current(call) -> None:
@@ -545,12 +613,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     }
 
     try:
+        await _async_wait_until_loaded(entry)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     except Exception as err:
         _LOGGER.warning("Error setting up platforms: %s", err)
         raise ConfigEntryNotReady(f"Error setting up platforms: {err}") from err
 
-    return True
+    _LOGGER.info(
+        "Emporia Vue is ready %.1f s after setup started", time.monotonic() - started
+    )
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -564,7 +635,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
     )
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
+        hass.data[DOMAIN].pop(entry.entry_id, None)
 
     return unload_ok
 
