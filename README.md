@@ -71,6 +71,11 @@ Emporia EV Chargers (EVSE) feature modernized V1 controls and live session telem
 - **Full Power Override:** A one-tap `Charge at full power` button entity (`button.<charger>_charge_at_full_power`) that immediately overrides solar or scheduled throttling to charge at maximum available current.
 - **Excess Solar Management:** For sites equipped with solar CTs, configuration switch entities under `EntityCategory.CONFIG` dynamically appear on eligible managing Vue energy monitors to enroll EV chargers and smart plugs in surplus solar charging.
 
+A channel that has never reported a numeric usage does not get an entity, so it
+does not show up stuck at 0.0 W. MainsFromGrid and MainsToGrid on a Vue without
+solar are the usual case: the API includes them with `usage: null`. A reported
+0 is kept. If the channel starts reporting later, the entity is added then.
+
 ### API Diagnostics
 
 The integration creates two diagnostic sensors for monitoring Emporia cloud
