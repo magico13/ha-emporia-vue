@@ -17,9 +17,23 @@ def is_newer_sample(
     identifier: str,
     timestamp: datetime,
 ) -> bool:
-    """Return whether a minute sample is newer than the last integrated one."""
+    """Return whether a minute sample is newer than the last integrated one.
+
+    Timestamps are compared in UTC: aware datetimes sharing one tzinfo object
+    compare by wall time, which would reject fresh samples during the repeated
+    hour of a DST fall-back transition.
+    """
     previous_timestamp = integrated_samples.get(identifier)
-    return previous_timestamp is None or timestamp > previous_timestamp
+    if previous_timestamp is None:
+        return True
+    return _as_utc(timestamp) > _as_utc(previous_timestamp)
+
+
+def _as_utc(timestamp: datetime) -> datetime:
+    """Return an aware timestamp in UTC; naive timestamps are assumed UTC."""
+    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+        return timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.astimezone(timezone.utc)
 
 
 class TolerantUpdateMethod(Generic[_DataT]):

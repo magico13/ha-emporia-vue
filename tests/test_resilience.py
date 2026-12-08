@@ -1,7 +1,7 @@
 """Tests for cloud-interruption tolerance helpers."""
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from importlib.util import module_from_spec, spec_from_file_location
 import logging
 from pathlib import Path
@@ -173,6 +173,50 @@ def test_only_integrates_newer_minute_samples() -> None:
         timestamp + timedelta(minutes=1),
     )
     assert is_newer_sample(integrated_samples, "new-channel", timestamp)
+
+
+class _FallBackZone(tzinfo):
+    """US Eastern around the 2026-11-01 fall-back, enough for these tests."""
+
+    _TRANSITION_UTC = datetime(2026, 11, 1, 6, 0)
+    _EDT = timedelta(hours=-4)
+    _EST = timedelta(hours=-5)
+
+    def utcoffset(self, dt: datetime | None) -> timedelta:
+        assert dt is not None
+        wall = dt.replace(tzinfo=None, fold=0)
+        if wall < datetime(2026, 11, 1, 1, 0):
+            return self._EDT
+        if wall < datetime(2026, 11, 1, 2, 0):
+            return self._EST if dt.fold else self._EDT
+        return self._EST
+
+    def dst(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+    def fromutc(self, dt: datetime) -> datetime:
+        utc = dt.replace(tzinfo=None)
+        if utc < self._TRANSITION_UTC:
+            return (utc + self._EDT).replace(tzinfo=self)
+        wall = utc + self._EST
+        repeated = wall < datetime(2026, 11, 1, 2, 0)
+        return wall.replace(tzinfo=self, fold=1 if repeated else 0)
+
+
+def test_newer_sample_across_dst_fall_back() -> None:
+    """Samples in the repeated DST hour are newer even if their wall time is not."""
+    zone = _FallBackZone()
+    last_edt = datetime(2026, 11, 1, 5, 59, tzinfo=timezone.utc).astimezone(zone)
+    first_est = datetime(2026, 11, 1, 6, 0, tzinfo=timezone.utc).astimezone(zone)
+    # Sanity check: same tzinfo object, so plain comparison uses wall time.
+    assert first_est.hour == 1 and last_edt.hour == 1
+    assert not first_est > last_edt
+
+    integrated_samples = {"device-channel": last_edt}
+    assert is_newer_sample(integrated_samples, "device-channel", first_est)
+
+    integrated_samples = {"device-channel": first_est}
+    assert not is_newer_sample(integrated_samples, "device-channel", last_edt)
 
 
 def test_records_end_to_end_update_duration(monkeypatch) -> None:
