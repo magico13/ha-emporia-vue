@@ -75,11 +75,30 @@ class EmporiaChargerCurrentNumber(EmporiaChargerEntity, NumberEntity):  # type: 
             site_map=site_map,
         )
         self._attr_native_min_value = 6.0
-        self._attr_native_max_value = float(device.evse.max_charging_rate)
+        # The V1 discovery payload reports the hardware ceiling (48 A); the
+        # status endpoint reports the configured limit, which is what the
+        # slider should be capped at.
+        self._discovery_max_value = float(
+            getattr(device.evse, "max_charging_rate", 0) or 48
+        )
+        self._attr_native_max_value = self._discovery_max_value
         self._attr_native_step = 1.0
         self._attr_translation_key = "charge_current_limit"
         self._attr_icon = "mdi:current-ac"
         self._attr_name = "Current Limit"
+
+    @property
+    def native_max_value(self) -> float:
+        """Return the configured maximum, preferring live status data."""
+        status = (
+            self.coordinator.data.get(self._device_gid)
+            if self.coordinator and self.coordinator.data
+            else None
+        )
+        configured_max = getattr(status, "max_charging_rate", 0)
+        if configured_max:
+            return float(configured_max)
+        return self._discovery_max_value
 
     @property
     def unique_id(self) -> str:
@@ -97,7 +116,7 @@ class EmporiaChargerCurrentNumber(EmporiaChargerEntity, NumberEntity):  # type: 
     async def async_set_native_value(self, value: float) -> None:
         """Set the charger current limit."""
         current = int(value)
-        current = max(6, min(current, int(self._attr_native_max_value)))
+        current = max(6, min(current, int(self.native_max_value)))
         charger_data = self.coordinator.data.get(self._device_gid)
         dev_id = self.device_id
         try:

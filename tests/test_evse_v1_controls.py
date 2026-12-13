@@ -427,3 +427,25 @@ async def test_canonical_evse_migration_no_deprecation_warnings(
 
     dep_warnings = [w for w in recorded if issubclass(w.category, DeprecationWarning)]
     assert dep_warnings == []
+
+
+def test_evse_current_number_max_prefers_status_configured_limit(
+    hass: HomeAssistant, mock_evse_device: tuple[VueDevice, EVSEDevice]
+) -> None:
+    """The slider max follows the configured limit from status, not the hardware ceiling."""
+    vue_dev, charger_dev = mock_evse_device
+    coord = MagicMock()
+    coord.data = {"1003": charger_dev}
+
+    number = EmporiaChargerCurrentNumber(coord, MagicMock(), vue_dev)
+    number.hass = hass
+
+    # V1 discovery reports the 48 A hardware ceiling; status reports the
+    # configured 24 A limit.
+    assert number.native_max_value == 48.0
+    charger_dev.max_charging_rate = 24
+    assert number.native_max_value == 24.0
+
+    # Without status data the discovery-time value is the fallback.
+    coord.data = {}
+    assert number.native_max_value == 48.0
