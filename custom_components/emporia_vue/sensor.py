@@ -35,12 +35,10 @@ from .charger_entity import (
     resolve_effective_charger_status,
     resolve_excess_solar_participation,
 )
-from .const import DOMAIN
+from .const import DOMAIN, SPLIT_PHASE_MAINS_CHANNELS
 from .resilience import TolerantUpdateMethod
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
-
-SPLIT_PHASE_MAINS_CHANNELS = ("Mains_A", "Mains_B", "Mains_C")
 
 
 # def setup_platform(hass, config, add_entities, discovery_info=None):

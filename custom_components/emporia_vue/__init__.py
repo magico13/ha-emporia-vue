@@ -26,6 +26,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from pyemvue import PyEmVue
@@ -61,6 +62,7 @@ from .const import (
     ENABLE_1M,
     ENABLE_1MON,
     SOLAR_INVERT,
+    SPLIT_PHASE_MAINS_CHANNELS,
     SYNC_CIRCUIT_NAMES,
     VUE_DATA,
 )
@@ -71,7 +73,6 @@ apply_cognito_compat()
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 PLATFORMS: list[str] = ["sensor", "switch", "number", "button"]
-SPLIT_PHASE_MAINS_CHANNELS = ("Mains_A", "Mains_B", "Mains_C")
 SENSITIVE_CONFIG_KEYS = {
     CONF_PASSWORD,
     CONF_ID_TOKEN,
@@ -1533,8 +1534,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
                 raise
 
-        hass.services.async_register(
-            DOMAIN, "set_charger_current", handle_set_charger_current
+        async_register_admin_service(
+            hass,
+            DOMAIN,
+            "set_charger_current",
+            handle_set_charger_current,
+            schema=vol.Schema(
+                {
+                    vol.Optional("current"): vol.Coerce(int),
+                    vol.Optional("device_id"): vol.Any(str, [str]),
+                    vol.Optional("entity_id"): vol.Any(str, [str]),
+                }
+            ),
         )
 
     except Exception as err:

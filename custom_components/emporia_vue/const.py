@@ -22,6 +22,7 @@ ENABLE_1MON = "enable_1mon"
 SOLAR_INVERT = "solar_invert"
 SYNC_CIRCUIT_NAMES = "sync_circuit_names"
 CUSTOMER_GID = "customer_gid"
+SPLIT_PHASE_MAINS_CHANNELS = ("Mains_A", "Mains_B", "Mains_C")
 CONFIG_TITLE = "title"
 
 AUTH_METHOD_SCHEMA = vol.Schema(

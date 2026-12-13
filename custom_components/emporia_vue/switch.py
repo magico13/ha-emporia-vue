@@ -388,11 +388,6 @@ class EmporiaVueExcessSolarLoadSwitch(
         return self._vue_id in self._get_excess_solar_map()
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        """Return excess solar load switch extra state attributes."""
-        return dict(super().extra_state_attributes or {})
-
-    @property
     def unique_id(self) -> str:
         """Unique ID for the switch entity."""
         return (
