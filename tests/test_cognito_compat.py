@@ -196,6 +196,11 @@ def test_pyemvue_login_and_refresh(signed_tokens, monkeypatch):
     }
     monkeypatch.setattr("pycognito.boto3.client", lambda *args, **kwargs: aws)
     monkeypatch.setattr(Cognito, "get_keys", lambda self: {"keys": [signed_tokens.jwk]})
+    # pyemvue >= 0.19.2 shares one process-wide JWKS cache fetched via
+    # requests.get, bypassing Cognito.get_keys; keep it offline.
+    monkeypatch.setattr(
+        pyemvue.auth, "get_jwks", lambda *args, **kwargs: {"keys": [signed_tokens.jwk]}
+    )
     customer = SimpleNamespace(email="user@example.com", customer_gid=123)
     monkeypatch.setattr(PyEmVue, "get_customer_details", lambda self: customer)
     vue = PyEmVue()
