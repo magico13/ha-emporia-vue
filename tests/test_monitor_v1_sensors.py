@@ -633,14 +633,20 @@ async def test_dynamic_voltage_sensor_registration_and_none_coordinator_data(
 
     # No voltage sensors registered while voltage is None
     assert not any(isinstance(e, CurrentVueVoltageSensor) for e in added_entities)
-    assert len(listeners) == 1
+    # Two listeners on the minute coordinator: voltage sensors and (since dd.4)
+    # power sensors for channels that appear after setup.
+    assert len(listeners) == 2
+    power_before = sum(isinstance(e, CurrentVuePowerSensor) for e in added_entities)
 
     # Simulate subsequent coordinator refresh providing voltage
     coord_1min.data["1001-Mains_A-1MIN"]["voltage"] = 120.4
     coord_1min.data["1001-Mains_B-1MIN"]["voltage"] = 121.1
-    listeners[0]()
-    # Repeating the callback must not duplicate entities
-    listeners[0]()
+    for cb in listeners:
+        cb()
+    # Repeating the callbacks must not duplicate entities
+    for cb in listeners:
+        cb()
+    assert sum(isinstance(e, CurrentVuePowerSensor) for e in added_entities) == power_before
 
     voltage_sensors = [
         e for e in added_entities if isinstance(e, CurrentVueVoltageSensor)
@@ -654,3 +660,68 @@ async def test_dynamic_voltage_sensor_registration_and_none_coordinator_data(
     coord_1min.data = None
     assert voltage_sensors[0].native_value is None
     assert power_sensor.native_value is None
+
+
+async def test_power_sensor_added_for_channel_appearing_later(
+    hass: HomeAssistant, split_phase_devices: dict[int, VueDevice]
+) -> None:
+    """A channel missing from the first fetch gets its power sensor on a later update.
+
+    Regression (dd.4): a replacement Vue's minute Balance channel was absent at setup
+    and never got a sensor until the integration was reloaded.
+    """
+    home_vue = split_phase_devices[1001]
+    entry = MockConfigEntry(domain=DOMAIN, entry_id="test_late_channel")
+    entry.add_to_hass(hass)
+
+    listeners = []
+    coord_1min = MagicMock()
+    coord_1min.async_add_listener.side_effect = lambda cb: listeners.append(cb) or (lambda: None)
+    coord_1min.data = {
+        "1001-1,2,3-1MIN": {
+            "scale": "1MIN",
+            "device_gid": 1001,
+            "channel_num": "1,2,3",
+            "info": home_vue,
+            "usage": 0.002,
+        },
+    }
+    hass.data.setdefault(DOMAIN, {})
+    hass.data[DOMAIN][entry.entry_id] = {
+        "coordinator_1min": coord_1min,
+        "coordinator_1mon": None,
+        "coordinator_day_sensor": None,
+        "coordinator_device_status": None,
+        "retry_update_methods": {},
+        "device_information": split_phase_devices,
+    }
+    added = []
+    await sensor_async_setup_entry(hass, entry, lambda ents: added.extend(ents))
+
+    def power_ids() -> list[str]:
+        return [e.unique_id for e in added if isinstance(e, CurrentVuePowerSensor)]
+
+    assert power_ids() == ["sensor.emporia_vue.instant.1001-1,2,3"]
+
+    # The merged virtual circuit shows up only in a later minute update.
+    coord_1min.data = {
+        **coord_1min.data,
+        "1001-Merged_100-1MIN": {
+            "scale": "1MIN",
+            "device_gid": 1001,
+            "channel_num": "Merged_100",
+            "info": home_vue,
+            "usage": 0.001,
+        },
+    }
+    for cb in listeners:
+        cb()
+    assert sorted(power_ids()) == [
+        "sensor.emporia_vue.instant.1001-1,2,3",
+        "sensor.emporia_vue.instant.1001-Merged_100",
+    ]
+
+    # Further updates never add duplicates.
+    for cb in listeners:
+        cb()
+    assert len(power_ids()) == 2

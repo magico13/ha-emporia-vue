@@ -100,36 +100,47 @@ async def async_setup_entry(
             if new_voltage_sensors:
                 async_add_entities(new_voltage_sensors)
 
-        if coordinator_1min.data:
-            async_add_entities(
-                CurrentVuePowerSensor(coordinator_1min, identifier, site_map=site_map)
-                for identifier in coordinator_1min.data
-                if _is_channel_active(coordinator_1min, identifier)
-                and coordinator_1min.data[identifier].get("channel_num")
-                not in SPLIT_PHASE_MAINS_CHANNELS
-            )
         _async_register_voltage_sensors()
         config_entry.async_on_unload(
             coordinator_1min.async_add_listener(_async_register_voltage_sensors)
         )
 
-    if coordinator_1mon and coordinator_1mon.data:
-        async_add_entities(
-            CurrentVuePowerSensor(coordinator_1mon, identifier, site_map=site_map)
-            for identifier in coordinator_1mon.data
-            if _is_channel_active(coordinator_1mon, identifier)
-            and coordinator_1mon.data[identifier].get("channel_num")
-            not in SPLIT_PHASE_MAINS_CHANNELS
+    # Power/energy sensors: created for every active channel at setup AND whenever a
+    # later update brings a channel that wasn't there yet (a device added or replaced
+    # while running, or a channel missing from the first fetch). Previously they were
+    # created only from the data present at setup, so a replacement Vue's minute
+    # Balance channel, absent from that first fetch, never got a sensor until a reload.
+    for coordinator in (coordinator_1min, coordinator_1mon, coordinator_day_sensor):
+        if coordinator is None:
+            continue
+        registered_power_ids: set[str] = set()
+
+        @callback
+        def _async_register_power_sensors(
+            coordinator=coordinator, registered=registered_power_ids
+        ) -> None:
+            if not coordinator.data:
+                return
+            new_sensors: list[SensorEntity] = []
+            for identifier, channel_data in coordinator.data.items():
+                if identifier in registered:
+                    continue
+                if not _is_channel_active(coordinator, identifier):
+                    continue
+                if channel_data.get("channel_num") in SPLIT_PHASE_MAINS_CHANNELS:
+                    continue
+                registered.add(identifier)
+                new_sensors.append(
+                    CurrentVuePowerSensor(coordinator, identifier, site_map=site_map)
+                )
+            if new_sensors:
+                async_add_entities(new_sensors)
+
+        _async_register_power_sensors()
+        config_entry.async_on_unload(
+            coordinator.async_add_listener(_async_register_power_sensors)
         )
 
-    if coordinator_day_sensor and coordinator_day_sensor.data:
-        async_add_entities(
-            CurrentVuePowerSensor(coordinator_day_sensor, identifier, site_map=site_map)
-            for identifier in coordinator_day_sensor.data
-            if _is_channel_active(coordinator_day_sensor, identifier)
-            and coordinator_day_sensor.data[identifier].get("channel_num")
-            not in SPLIT_PHASE_MAINS_CHANNELS
-        )
 
     retry_update_methods: dict[str, TolerantUpdateMethod] = hass.data[DOMAIN][
         config_entry.entry_id
