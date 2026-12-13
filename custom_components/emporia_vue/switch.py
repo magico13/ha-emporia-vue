@@ -191,6 +191,18 @@ class EmporiaOutletSwitch(EmporiaLocationEntityMixin, CoordinatorEntity, SwitchE
         )
 
     @property
+    def available(self) -> bool:
+        """Return True if the plug is connected to the Emporia cloud."""
+        if not super().available:
+            return False
+        outlet = (
+            self.coordinator.data.get(self._device_gid)
+            if self.coordinator and self.coordinator.data
+            else None
+        )
+        return bool(getattr(outlet, "connected", True))
+
+    @property
     def is_on(self) -> bool:
         """Return the state of the switch."""
         return self.coordinator.data[self._device_gid].outlet_on

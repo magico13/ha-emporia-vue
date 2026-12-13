@@ -776,3 +776,35 @@ async def test_excess_solar_load_switch_unavailable_and_guards_missing_target_eg
     with pytest.raises(HomeAssistantError):
         await switch.async_turn_off()
     assert not vue.set_excess_generation.called
+
+
+@pytest.mark.parametrize(
+    ("connected", "expected_available"),
+    [
+        pytest.param(True, True, id="online"),
+        pytest.param(False, False, id="offline"),
+    ],
+)
+def test_outlet_switch_available_follows_connectivity(
+    hass: HomeAssistant,
+    connected: bool,
+    expected_available: bool,
+) -> None:
+    """Offline plugs are unavailable so commands are not sent to them."""
+    vue_plug = VueDevice(gid=1005, modelNum="OUTLET-001")
+    vue_plug.device_name = "Pool Pump"
+    vue_plug.load_gid = 1005
+    outlet_dev = OutletDevice(gid=1005, on=True)
+    outlet_dev.connected = connected
+    vue_plug.outlet = outlet_dev
+
+    coord = MagicMock()
+    coord.last_update_success = True
+    coord.data = {"1005": outlet_dev}
+
+    switch = EmporiaOutletSwitch(
+        coord, MagicMock(), "1005", vue_plug, {1005: vue_plug}
+    )
+    switch.hass = hass
+
+    assert switch.available is expected_available
