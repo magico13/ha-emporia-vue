@@ -847,6 +847,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             ):
                                 continue
                             await check_for_midnight(timestamp, int(device_gid), day_id)
+                            if not should_integrate_sample(data):
+                                LAST_DAY_INTEGRATED_MINUTE[day_id] = timestamp
+                                continue
 
                             LAST_DAY_DATA[day_id]["usage"] += data[
                                 "usage"
@@ -896,6 +899,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             await check_for_new_month(
                                 timestamp, int(device_gid), month_id
                             )
+                            if not should_integrate_sample(data):
+                                LAST_MONTH_INTEGRATED_MINUTE[month_id] = timestamp
+                                continue
 
                             LAST_MONTH_DATA[month_id]["usage"] += data[
                                 "usage"
@@ -2010,6 +2016,10 @@ async def parse_flattened_usage_data(
             # Fix the usage if we got None
             # Use the last value if we have it, otherwise use zero
             fixed_usage: float = channel.usage if channel else 0.0
+            # A substituted value is not a measurement: it must not be integrated into
+            # the day/month totals (an offline device would otherwise keep adding its
+            # last minute's usage every minute until the next API refresh).
+            estimated: bool = channel is None or fixed_usage is None
             if fixed_usage is None:
                 fixed_usage = handle_none_usage(scale, identifier)
                 _LOGGER.info(
@@ -2043,6 +2053,7 @@ async def parse_flattened_usage_data(
                 "info": info,
                 "reset": reset_datetime,
                 "timestamp": local_time,
+                "estimated": estimated,
             }
     if unused_data:
         # unused_data is not json serializable because VueDeviceChannelUsage
@@ -2315,6 +2326,11 @@ def apply_api_update_debounce(
                     updated_usage,
                 )
                 updated["usage"] = bounded_usage
+
+
+def should_integrate_sample(data: dict[str, Any]) -> bool:
+    """Return whether a minute sample is a measurement that may be added to totals."""
+    return not data.get("estimated", False)
 
 
 def is_in_reset_debounce_window(
