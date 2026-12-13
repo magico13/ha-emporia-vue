@@ -129,6 +129,37 @@ async def test_parse_skips_null_and_missing_but_keeps_reported_zero():
     assert all(ch.channel_num != "MainsFromGrid" for ch in device.channels)
 
 
+async def test_parse_keeps_mains_legs_that_only_have_voltage():
+    """Mains_A/B have no usage, only voltage from the separate VOLTS request.
+
+    They must still reach the data so the voltage sensors get a reading, without a
+    usage value that could be integrated. A merged branch circuit with voltage but no
+    usage is still skipped.
+    """
+    emporia.DEVICE_INFORMATION[1] = _panel(1, "1,2,3", "Mains_A", "Mains_B", "2")
+    flattened = {
+        "1-1,2,3-1MIN": VueDeviceChannelUsage(
+            gid=1, usage=0.3, channelNum="1,2,3", name="Main", timestamp=NOW
+        ),
+    }
+    voltage = {
+        f"1-{num}-1MIN": VueDeviceChannelUsage(
+            gid=1, usage=volts, channelNum=num, name=num, timestamp=NOW
+        )
+        for num, volts in (("Mains_A", 119.3), ("Mains_B", 119.1), ("2", 238.5))
+    }
+    data: dict = {}
+    await emporia.parse_flattened_usage_data(
+        flattened, Scale.MINUTE.value, data, NOW, NOW, voltage
+    )
+    assert data["1-Mains_A-1MIN"]["voltage"] == 119.3
+    assert data["1-Mains_B-1MIN"]["voltage"] == 119.1
+    assert data["1-Mains_A-1MIN"]["usage"] is None
+    assert not emporia.should_integrate_sample(data["1-Mains_A-1MIN"])
+    assert "1-2-1MIN" not in data
+    assert data["1-1,2,3-1MIN"]["usage"] == 0.3
+
+
 async def test_parse_reuses_last_value_and_promotes_a_channel_once_it_reports():
     emporia.DEVICE_INFORMATION[1] = _panel(1, "1,2,3")
     emporia.LAST_MINUTE_DATA["1-1,2,3-1MIN"] = {"usage": 0.4}

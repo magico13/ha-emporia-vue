@@ -2018,6 +2018,11 @@ async def parse_flattened_usage_data(
             # not create a stuck 0.0 W entity (MainsFromGrid / MainsToGrid on a
             # Vue without solar are present in the API with usage null).
             raw_usage = channel.usage if channel is not None else None
+            channel_voltage: float | None = None
+            if flattened_voltage and identifier in flattened_voltage:
+                v_chan = flattened_voltage[identifier]
+                if v_chan.usage is not None:
+                    channel_voltage = float(v_chan.usage)
             # A substituted value is not a measurement: it must not be integrated into
             # the day/month totals (an offline device would otherwise keep adding its
             # last minute's usage every minute until the next API refresh).
@@ -2025,30 +2030,34 @@ async def parse_flattened_usage_data(
             if raw_usage is None:
                 fixed_usage = handle_none_usage(scale, identifier)
                 if fixed_usage is None:
-                    continue
-                _LOGGER.info(
-                    "Got None usage for device %s channel %s scale %s and timestamp %s. "
-                    "Instead using a value of %s",
-                    gid,
-                    channel_num,
-                    scale,
-                    local_time.isoformat(),
-                    fixed_usage,
-                )
+                    # The split-phase mains legs never carry usage; they exist for
+                    # their voltage, which comes from a separate request. Keep them
+                    # (usage stays None and is never integrated) so the voltage
+                    # sensors still get their reading.
+                    if (
+                        channel_num not in SPLIT_PHASE_MAINS_CHANNELS
+                        or channel_voltage is None
+                    ):
+                        continue
+                else:
+                    _LOGGER.info(
+                        "Got None usage for device %s channel %s scale %s and timestamp %s. "
+                        "Instead using a value of %s",
+                        gid,
+                        channel_num,
+                        scale,
+                        local_time.isoformat(),
+                        fixed_usage,
+                    )
             else:
                 fixed_usage = raw_usage
 
-            bidirectional = "bidirectional" in info_channel.type.lower()
-            is_solar = info_channel.channel_type_gid == 13
-            fixed_usage = fix_usage_sign(
-                channel_num, fixed_usage, bidirectional, is_solar, INVERT_SOLAR
-            )
-
-            channel_voltage: float | None = None
-            if flattened_voltage and identifier in flattened_voltage:
-                v_chan = flattened_voltage[identifier]
-                if v_chan.usage is not None:
-                    channel_voltage = float(v_chan.usage)
+            if fixed_usage is not None:
+                bidirectional = "bidirectional" in info_channel.type.lower()
+                is_solar = info_channel.channel_type_gid == 13
+                fixed_usage = fix_usage_sign(
+                    channel_num, fixed_usage, bidirectional, is_solar, INVERT_SOLAR
+                )
 
             data[identifier] = {
                 "device_gid": gid,
