@@ -184,6 +184,7 @@ class EmporiaOutletSwitch(EmporiaLocationEntityMixin, CoordinatorEntity, SwitchE
             or self._device.model,
             model=self._device.model,
             sw_version=self._device.firmware,
+            serial_number=self._device.manufacturer_id,
             manufacturer="Emporia",
             serial_number=str(self._device.manufacturer_id)
             if self._device.manufacturer_id
