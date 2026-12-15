@@ -289,7 +289,18 @@ class CurrentVuePowerSensor(
                 else None,
             )
 
-        dev_info = DeviceInfo(
+        # Pass these when creating DeviceInfo: setting them as items afterwards is
+        # deprecated and stops working in Home Assistant 2027.12.
+        translation: dict[str, Any] = {}
+        if not self._channel.name and self._channel.channel_num.isdigit():
+            translation = {
+                "translation_key": "circuit",
+                "translation_placeholders": {
+                    "device_name": monitor_name,
+                    "channel_number": str(self._channel.channel_num),
+                },
+            }
+        return DeviceInfo(
             identifiers={
                 (DOMAIN, f"{self._device.device_gid}-{self._channel.channel_num}")
             },
@@ -298,14 +309,8 @@ class CurrentVuePowerSensor(
             model_id=None,
             sw_version=self._device.firmware,
             manufacturer="Emporia",
+            **translation,
         )
-        if not self._channel.name and self._channel.channel_num.isdigit():
-            dev_info["translation_key"] = "circuit"
-            dev_info["translation_placeholders"] = {
-                "device_name": monitor_name,
-                "channel_number": str(self._channel.channel_num),
-            }
-        return dev_info
 
     @property
     def last_reset(self) -> datetime | None:

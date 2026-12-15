@@ -5,8 +5,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import label_registry as lr
 from pyemvue.device import ChargerDevice, OutletDevice, VueDevice, VueDeviceChannel
 from pyemvue.enums import Scale
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -474,7 +476,8 @@ async def test_safe_device_pruning(
         identifiers={(DOMAIN, "1001-6")},
         name="Home Vue circuit 6",
     )
-    dev_reg.async_update_device(d3.id, area_id="kitchen_area")
+    kitchen = ar.async_get(hass).async_create("Kitchen")
+    dev_reg.async_update_device(d3.id, area_id=kitchen.id)
 
     # Device 4: inactive dummy CT device (channel 7), customized labels -> PRESERVED
     ch7 = VueDeviceChannel(
@@ -488,7 +491,8 @@ async def test_safe_device_pruning(
         identifiers={(DOMAIN, "1001-7")},
         name="Home Vue circuit 7",
     )
-    dev_reg.async_update_device(d4.id, labels={"favorite"})
+    favorite = lr.async_get(hass).async_create("Favorite")
+    dev_reg.async_update_device(d4.id, labels={favorite.label_id})
 
     # Device 5: inactive dummy CT device (channel 8), has entity disabled by USER -> PRESERVED
     ch8 = VueDeviceChannel(
@@ -742,13 +746,15 @@ async def test_prune_preserves_devices_with_entity_customizations(
     entry.add_to_hass(hass)
     dev_reg = dr.async_get(hass)
     ent_reg = er.async_get(hass)
+    garage = ar.async_get(hass).async_create("Garage")
+    important = lr.async_get(hass).async_create("Important")
 
     test_cases = [
         ("1", {"hidden_by": er.RegistryEntryHider.USER}),
         ("2", {"name": "Custom Entity Name"}),
         ("3", {"icon": "mdi:flash"}),
-        ("4", {"area_id": "garage"}),
-        ("5", {"labels": {"important"}}),
+        ("4", {"area_id": garage.id}),
+        ("5", {"labels": {important.label_id}}),
     ]
     channels: list[VueDeviceChannel] = []
     for idx, (ch_num, ent_kwargs) in enumerate(test_cases, start=1):
@@ -766,6 +772,8 @@ async def test_prune_preserves_devices_with_entity_customizations(
             f"sensor.emporia_vue.6001.{ch_num}.1MIN",
             config_entry=entry,
             device_id=dev.id,
+            original_name="Power Minute Average",
+            has_entity_name=True,
         )
         ent_reg.async_update_entity(ent.entity_id, **ent_kwargs)
 
