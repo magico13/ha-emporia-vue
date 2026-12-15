@@ -33,8 +33,15 @@ class TolerantUpdateMethod(Generic[_DataT]):
         logger: logging.Logger,
         recoverable_exceptions: tuple[type[BaseException], ...],
         tolerated_failures: int,
+        retained_data: Callable[[], _DataT | None] | None = None,
     ) -> None:
-        """Initialize a timeout-tolerant update method."""
+        """Initialize a timeout-tolerant update method.
+
+        ``retained_data`` optionally returns the data to keep during a tolerated
+        failure (for example a coordinator's current data, when something other
+        than this method also updates it). Without it, or when it returns None,
+        the last successful result is kept.
+        """
         if tolerated_failures < 0:
             raise ValueError("tolerated_failures must not be negative")
 
@@ -49,6 +56,7 @@ class TolerantUpdateMethod(Generic[_DataT]):
         self._last_attempt: datetime | None = None
         self._last_duration_ms: float | None = None
         self._last_data: _DataT | object = _MISSING
+        self._retained_data = retained_data
         self._listeners: set[Callable[[], None]] = set()
 
     @property
@@ -102,8 +110,13 @@ class TolerantUpdateMethod(Generic[_DataT]):
             self._consecutive_failures += 1
             self._total_failures += 1
             self._last_failure = datetime.now(UTC)
+            retained: _DataT | object = self._last_data
+            if self._retained_data is not None:
+                current = self._retained_data()
+                if current is not None:
+                    retained = current
             if (
-                self._last_data is _MISSING
+                retained is _MISSING
                 or self._consecutive_failures > self._tolerated_failures
             ):
                 raise
@@ -116,7 +129,7 @@ class TolerantUpdateMethod(Generic[_DataT]):
                 self._tolerated_failures,
                 err,
             )
-            return cast(_DataT, self._last_data)
+            return cast(_DataT, retained)
         else:
             if self._consecutive_failures:
                 self._logger.info(

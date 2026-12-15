@@ -4,6 +4,7 @@ import asyncio
 import calendar
 import logging
 import re
+import time
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta, tzinfo
 from functools import partial
@@ -99,6 +100,14 @@ INVERT_SOLAR: bool = True
 
 TOLERATED_UPDATE_FAILURES = 2
 
+# When the v1 usage call fails, fetch_device_usages falls back to the legacy usage
+# API, which numbers some channels differently (a merged circuit is "97" there and
+# "Merged_100" in v1). The legacy device list carries both ids, so it maps them.
+LEGACY_CHANNEL_MAP: dict[int, dict[str, str]] = {}
+LEGACY_CHANNEL_MAP_LOADED: dict[int, float] = {}
+LEGACY_CHANNEL_MAP_RELOAD_SECONDS = 30 * 60
+LEGACY_UNMAPPED_LOGGED: set[tuple[int, str]] = set()
+
 
 def redact_config_data(data: Mapping[str, Any]) -> dict[str, Any]:
     """Return config data with sensitive auth values hidden for logging."""
@@ -125,6 +134,83 @@ async def _async_discover_devices(
     if not devices:
         devices = await loop.run_in_executor(None, vue.get_devices)
     return devices
+
+
+def channel_num_from_channel_id(channel_id: str) -> str:
+    """Return the channel number pyemvue derives from a v1 channel id."""
+    if channel_id == "Mains":
+        return "1,2,3"
+    if channel_id.startswith("Branch_"):
+        return channel_id.split("_", 1)[1]
+    return channel_id
+
+
+def load_legacy_channel_map(vue: PyEmVue) -> None:
+    """Load legacy channel number -> v1 channel number for channels that differ."""
+    devices = vue.get_devices()
+    now = time.monotonic()
+    for device in devices:
+        mapping: dict[str, str] = {}
+        for channel in device.channels or []:
+            channel_id = getattr(channel, "channel_id", "") or ""
+            if not channel_id or not channel.channel_num:
+                continue
+            v1_num = channel_num_from_channel_id(channel_id)
+            if v1_num != channel.channel_num:
+                mapping[channel.channel_num] = v1_num
+        LEGACY_CHANNEL_MAP[device.device_gid] = mapping
+        LEGACY_CHANNEL_MAP_LOADED[device.device_gid] = now
+
+
+def _is_unknown_legacy_num(device_gid: int, num: str) -> bool:
+    """Return True for a numeric channel the v1 device list does not have."""
+    device = DEVICE_INFORMATION.get(device_gid)
+    if device is None or not num.isdigit():
+        return False
+    return num not in {str(channel.channel_num) for channel in device.channels or []}
+
+
+def remap_legacy_usage(
+    vue: PyEmVue, usage_devices: dict[int, VueUsageDevice]
+) -> None:
+    """Rename legacy channel numbers in usage data to the v1 numbers in place."""
+    for usage in usage_devices.values():
+        if not usage.channels:
+            continue
+        gid = usage.device_gid
+        for channel in list(usage.channels.values()):
+            num = str(channel.channel_num)
+            target = LEGACY_CHANNEL_MAP.get(gid, {}).get(num)
+            if (
+                target is None
+                and _is_unknown_legacy_num(gid, num)
+                and time.monotonic() - LEGACY_CHANNEL_MAP_LOADED.get(gid, -1e9)
+                >= LEGACY_CHANNEL_MAP_RELOAD_SECONDS
+            ):
+                LEGACY_CHANNEL_MAP_LOADED[gid] = time.monotonic()
+                try:
+                    load_legacy_channel_map(vue)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("Failed to reload legacy channel map: %s", err)
+                target = LEGACY_CHANNEL_MAP.get(gid, {}).get(num)
+            if target is not None:
+                channel.channel_num = target
+                usage.channels.pop(num, None)
+                usage.channels[target] = channel
+            elif _is_unknown_legacy_num(gid, num):
+                # A legacy-only number with no v1 equivalent: drop it rather than
+                # create an entity that only exists while the fallback is in use.
+                usage.channels.pop(num, None)
+                if (gid, num) not in LEGACY_UNMAPPED_LOGGED:
+                    LEGACY_UNMAPPED_LOGGED.add((gid, num))
+                    _LOGGER.debug(
+                        "Legacy usage channel %s on device %s has no v1 id; skipped",
+                        num,
+                        gid,
+                    )
+                continue
+            if channel.nested_devices:
+                remap_legacy_usage(vue, channel.nested_devices)
 
 
 def _merge_discovered_devices(
@@ -707,6 +793,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     DEVICE_INFORMATION = {}
     LAST_DAY_INTEGRATED_MINUTE.clear()
     LAST_MONTH_INTEGRATED_MINUTE.clear()
+    LEGACY_CHANNEL_MAP.clear()
+    LEGACY_CHANNEL_MAP_LOADED.clear()
+    LEGACY_UNMAPPED_LOGGED.clear()
 
     entry_data = {**entry.data, **entry.options}
     _LOGGER.debug(
@@ -763,6 +852,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     try:
         devices: list[VueDevice] = await _async_discover_devices(vue, loop)
         _merge_discovered_devices(devices, DEVICE_GIDS, DEVICE_INFORMATION)
+        try:
+            await loop.run_in_executor(None, load_legacy_channel_map, vue)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Failed to load legacy channel map: %s", err)
 
         # Cross-resolve parent_device_gid if parent_device_id is provided
         _resolve_parent_device_gids(DEVICE_INFORMATION)
@@ -983,6 +1076,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             for device in DEVICE_INFORMATION.values()
         )
 
+        # Last good excess-solar results, kept for up to TOLERATED_UPDATE_FAILURES
+        # polls when those fetches fail while the rest of the status poll succeeds.
+        excess_hold: dict[str, Any] = {
+            "monitors": None,
+            "monitors_misses": 0,
+            "by_device_id": {},
+            "misses": {},
+        }
+
         async def async_update_device_status() -> dict[str, Any]:
             """Fetch device status (outlets and chargers)."""
             try:
@@ -1003,6 +1105,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         excess_monitors = await hass.async_add_executor_job(
                             vue.get_excess_generation_monitors
                         )
+                        excess_hold["monitors"] = excess_monitors
+                        excess_hold["monitors_misses"] = 0
                         if excess_monitors and excess_monitors.monitors:
                             for mon in excess_monitors.monitors:
                                 try:
@@ -1011,17 +1115,47 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                     )
                                     if em_eg:
                                         excess_solar_by_device_id[mon.device_id] = em_eg
+                                        excess_hold["by_device_id"][mon.device_id] = (
+                                            em_eg
+                                        )
+                                        excess_hold["misses"][mon.device_id] = 0
                                 except Exception as err:  # noqa: BLE001
                                     _LOGGER.debug(
                                         "Failed to fetch excess generation for monitor %s: %s",
                                         mon.device_id,
                                         err,
                                     )
+                                    misses = excess_hold["misses"].get(mon.device_id, 0)
+                                    held = excess_hold["by_device_id"].get(
+                                        mon.device_id
+                                    )
+                                    if held is not None and (
+                                        misses < TOLERATED_UPDATE_FAILURES
+                                    ):
+                                        excess_hold["misses"][mon.device_id] = (
+                                            misses + 1
+                                        )
+                                        excess_solar_by_device_id[mon.device_id] = held
+                                    else:
+                                        excess_hold["by_device_id"].pop(
+                                            mon.device_id, None
+                                        )
                     except Exception as err:  # noqa: BLE001
                         _LOGGER.debug(
                             "Failed to fetch excess generation monitors: %s",
                             err,
                         )
+                        if excess_hold["monitors"] is not None and (
+                            excess_hold["monitors_misses"] < TOLERATED_UPDATE_FAILURES
+                        ):
+                            excess_hold["monitors_misses"] += 1
+                            excess_monitors = excess_hold["monitors"]
+                            excess_solar_by_device_id = dict(
+                                excess_hold["by_device_id"]
+                            )
+                        else:
+                            excess_hold["monitors"] = None
+                            excess_hold["by_device_id"] = {}
 
                 data["excess_monitors"] = excess_monitors
                 data["excess_solar_by_device_id"] = excess_solar_by_device_id
@@ -1063,12 +1197,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         coordinator_device_status = None
         if has_controllable_devices:
+            # The status stream also updates this coordinator's data, so a tolerated
+            # failure keeps the current data rather than the last poll's result.
+            device_status_update_method = TolerantUpdateMethod(
+                async_update_device_status,
+                name="Device status",
+                logger=_LOGGER,
+                recoverable_exceptions=(UpdateFailed,),
+                tolerated_failures=TOLERATED_UPDATE_FAILURES,
+                retained_data=lambda: (
+                    coordinator_device_status.data
+                    if coordinator_device_status is not None
+                    else None
+                ),
+            )
+            retry_update_methods["device_status"] = device_status_update_method
             coordinator_device_status = DataUpdateCoordinator(
                 hass,
                 _LOGGER,
                 config_entry=entry,
                 name="device_status",
-                update_method=async_update_device_status,
+                update_method=device_status_update_method,
                 update_interval=timedelta(minutes=1),
             )
             await coordinator_device_status.async_config_entry_first_refresh()
@@ -1877,6 +2026,7 @@ def fetch_device_usages(
             try:
                 res = method(gids, instant, scale)
                 if res:
+                    remap_legacy_usage(vue, res)
                     return res
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("%s failed: %s", method_name, err)
