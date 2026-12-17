@@ -482,7 +482,7 @@ async def test_a_null_reading_keeps_the_last_value_at_every_scale(scale, store):
     """The month total used to drop to 0."""
     with patch.object(emporia, store, {f"1-5-{scale}": {"usage": 12.5}}):
         assert emporia.handle_none_usage(scale, f"1-5-{scale}") == 12.5
-    assert emporia.handle_none_usage(scale, f"1-5-{scale}") == 0
+    assert emporia.handle_none_usage(scale, f"1-5-{scale}") is None
 
 
 @pytest.mark.parametrize("scale", ["1D", "1MON"])
