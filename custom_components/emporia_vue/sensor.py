@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
@@ -89,7 +90,10 @@ async def async_setup_entry(
                     continue
                 if (
                     channel_data.get("channel_num") in SPLIT_PHASE_MAINS_CHANNELS
-                    and channel_data.get("voltage") is not None
+                    and (
+                        channel_data.get("voltage") is not None
+                        or channel_data.get("known_voltage")
+                    )
                 ):
                     registered_voltage_ids.add(identifier)
                     new_voltage_sensors.append(
@@ -100,35 +104,43 @@ async def async_setup_entry(
             if new_voltage_sensors:
                 async_add_entities(new_voltage_sensors)
 
-        if coordinator_1min.data:
-            async_add_entities(
-                CurrentVuePowerSensor(coordinator_1min, identifier, site_map=site_map)
-                for identifier in coordinator_1min.data
-                if _is_channel_active(coordinator_1min, identifier)
-                and coordinator_1min.data[identifier].get("channel_num")
-                not in SPLIT_PHASE_MAINS_CHANNELS
-            )
         _async_register_voltage_sensors()
         config_entry.async_on_unload(
             coordinator_1min.async_add_listener(_async_register_voltage_sensors)
         )
 
-    if coordinator_1mon and coordinator_1mon.data:
-        async_add_entities(
-            CurrentVuePowerSensor(coordinator_1mon, identifier, site_map=site_map)
-            for identifier in coordinator_1mon.data
-            if _is_channel_active(coordinator_1mon, identifier)
-            and coordinator_1mon.data[identifier].get("channel_num")
-            not in SPLIT_PHASE_MAINS_CHANNELS
-        )
+    # Power/energy sensors: created for every active channel at setup AND whenever a
+    # later update brings a channel that wasn't there yet (a device added or replaced
+    # while running, or a channel missing from the first fetch).
+    for coordinator in (coordinator_1min, coordinator_1mon, coordinator_day_sensor):
+        if coordinator is None:
+            continue
+        registered_power_ids: set[str] = set()
 
-    if coordinator_day_sensor and coordinator_day_sensor.data:
-        async_add_entities(
-            CurrentVuePowerSensor(coordinator_day_sensor, identifier, site_map=site_map)
-            for identifier in coordinator_day_sensor.data
-            if _is_channel_active(coordinator_day_sensor, identifier)
-            and coordinator_day_sensor.data[identifier].get("channel_num")
-            not in SPLIT_PHASE_MAINS_CHANNELS
+        @callback
+        def _async_register_power_sensors(
+            coordinator=coordinator, registered=registered_power_ids
+        ) -> None:
+            if not coordinator.data:
+                return
+            new_sensors: list[SensorEntity] = []
+            for identifier, channel_data in coordinator.data.items():
+                if identifier in registered:
+                    continue
+                if not _is_channel_active(coordinator, identifier):
+                    continue
+                if channel_data.get("channel_num") in SPLIT_PHASE_MAINS_CHANNELS:
+                    continue
+                registered.add(identifier)
+                new_sensors.append(
+                    CurrentVuePowerSensor(coordinator, identifier, site_map=site_map)
+                )
+            if new_sensors:
+                async_add_entities(new_sensors)
+
+        _async_register_power_sensors()
+        config_entry.async_on_unload(
+            coordinator.async_add_listener(_async_register_power_sensors)
         )
 
     retry_update_methods: dict[str, TolerantUpdateMethod] = hass.data[DOMAIN][
@@ -196,7 +208,7 @@ async def async_setup_entry(
 
 
 class CurrentVuePowerSensor(
-    EmporiaLocationEntityMixin, CoordinatorEntity, SensorEntity
+    EmporiaLocationEntityMixin, CoordinatorEntity, RestoreSensor
 ):  # type: ignore
     """Representation of a Vue Sensor's current power."""
 
@@ -231,6 +243,8 @@ class CurrentVuePowerSensor(
             )
         self._channel: VueDeviceChannel = final_channel
         self._iskwh = self.scale_is_energy()
+        self._restored_value: float | None = None
+        self._restored_reset: datetime | None = None
 
         self._attr_has_entity_name = True
         if self._iskwh:
@@ -308,6 +322,37 @@ class CurrentVuePowerSensor(
         return dev_info
 
     @property
+    def available(self) -> bool:
+        """Minute power is unavailable while Emporia sends no reading for the channel.
+
+        The last reading is kept for the tolerated number of polls first (see
+        ReadingTracker); the first new reading brings it back. Energy and other
+        scales are not affected.
+        """
+        if not super().available:
+            return False
+        if self._scale != Scale.MINUTE.value:
+            return True
+        data = self.coordinator.data.get(self._id) if self.coordinator.data else None
+        return not (data and data.get("no_reading"))
+
+    async def async_added_to_hass(self) -> None:
+        """Remember an energy sensor's value from before the restart."""
+        await super().async_added_to_hass()
+        if not self._iskwh:
+            return
+        last_data = await self.async_get_last_sensor_data()
+        last_state = await self.async_get_last_state()
+        if last_data is None or last_state is None:
+            return
+        try:
+            self._restored_value = float(last_data.native_value)
+        except (TypeError, ValueError):
+            return
+        reset = last_state.attributes.get("last_reset")
+        self._restored_reset = dt_util.parse_datetime(reset) if reset else None
+
+    @property
     def last_reset(self) -> datetime | None:
         """Reset time of the daily/monthly sensor. Midnight local time."""
         if self.coordinator.data and self._id in self.coordinator.data:
@@ -318,8 +363,22 @@ class CurrentVuePowerSensor(
     def native_value(self) -> float | None:
         """Return the state of the sensor."""
         if self.coordinator.data and self._id in self.coordinator.data:
-            usage = self.coordinator.data[self._id]["usage"]
-            return self.scale_usage(usage) if usage is not None else None
+            data = self.coordinator.data[self._id]
+            usage = data["usage"]
+            if usage is not None:
+                return self.scale_usage(usage)
+            # No value from Emporia: an energy sensor shows its value from before the
+            # restart, but only within the same day/month period.
+            reset = data.get("reset")
+            if (
+                self._iskwh
+                and self._restored_value is not None
+                and reset is not None
+                and self._restored_reset is not None
+                and self._restored_reset == reset
+            ):
+                return self._restored_value
+            return None
         return None
 
     @property
@@ -428,6 +487,14 @@ class CurrentVueVoltageSensor(
             if self._device.manufacturer_id
             else None,
         )
+
+    @property
+    def available(self) -> bool:
+        """Voltage is unavailable once Emporia has sent none for too many polls.
+
+        A leg that is in use always has a voltage, so there is no "unknown" state.
+        """
+        return super().available and self.native_value is not None
 
     @property
     def native_value(self) -> float | None:
@@ -701,7 +768,22 @@ class EmporiaChargerStatusSensor(EmporiaChargerSensorBase):
         return f"emporia_vue.charger_status_{self._device_gid}"
 
 
-class EmporiaChargerSessionEnergySensor(EmporiaChargerSensorBase):
+class EmporiaChargerDetailsSensor(EmporiaChargerSensorBase):
+    """Base for sensors read from the charger's session details.
+
+    Those come from their own request. "Unknown" means there is no charging session;
+    "unavailable" means the details could not be read.
+    """
+
+    @property
+    def available(self) -> bool:
+        """Return True unless the details have been missing for too many polls."""
+        return super().available and not getattr(
+            self._get_charger_data(), "details_unavailable", False
+        )
+
+
+class EmporiaChargerSessionEnergySensor(EmporiaChargerDetailsSensor):
     """Representation of an Emporia Charger session energy sensor."""
 
     def __init__(
@@ -737,7 +819,7 @@ class EmporiaChargerSessionEnergySensor(EmporiaChargerSensorBase):
         return f"sensor.emporia_vue.session_energy.{self._device_gid}"
 
 
-class EmporiaChargerCurrentSensor(EmporiaChargerSensorBase):
+class EmporiaChargerCurrentSensor(EmporiaChargerDetailsSensor):
     """Representation of an Emporia Charger real-time charging current sensor."""
 
     def __init__(
@@ -774,7 +856,7 @@ class EmporiaChargerCurrentSensor(EmporiaChargerSensorBase):
         return f"sensor.emporia_vue.charging_current.{self._device_gid}"
 
 
-class EmporiaChargerPowerSensor(EmporiaChargerSensorBase):
+class EmporiaChargerPowerSensor(EmporiaChargerDetailsSensor):
     """Representation of an Emporia Charger real-time charging power sensor."""
 
     def __init__(
@@ -811,7 +893,7 @@ class EmporiaChargerPowerSensor(EmporiaChargerSensorBase):
         return f"sensor.emporia_vue.charging_power.{self._device_gid}"
 
 
-class EmporiaChargerSessionCostSensor(EmporiaChargerSensorBase):
+class EmporiaChargerSessionCostSensor(EmporiaChargerDetailsSensor):
     """Representation of an Emporia Charger session cost sensor."""
 
     def __init__(
@@ -854,7 +936,7 @@ class EmporiaChargerSessionCostSensor(EmporiaChargerSensorBase):
         return f"sensor.emporia_vue.session_cost.{self._device_gid}"
 
 
-class EmporiaChargerPlugInTimeSensor(EmporiaChargerSensorBase):
+class EmporiaChargerPlugInTimeSensor(EmporiaChargerDetailsSensor):
     """Representation of an Emporia Charger vehicle plug-in timestamp sensor."""
 
     def __init__(
