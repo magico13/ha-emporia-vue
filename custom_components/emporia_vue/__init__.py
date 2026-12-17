@@ -97,6 +97,18 @@ LAST_MONTH_DATA: dict[str, Any] = {}
 LAST_MONTH_UPDATE: datetime | None = None
 LAST_MONTH_INTEGRATED_MINUTE: dict[str, datetime] = {}
 INVERT_SOLAR: bool = True
+# Channels set up as has_data=False that have since appeared in usage data; the
+# device registry is re-synced for them after the update that found them.
+CHANNELS_STARTED_REPORTING: set[tuple[int, str]] = set()
+# Emporia's per-channel has_data flag is re-read this often while running, to pick up
+# circuits that start reporting. It is never used to decide that one has stopped.
+HAS_DATA_REFRESH_INTERVAL = timedelta(minutes=15)
+LAST_HAS_DATA_REFRESH: datetime | None = None
+# Minute identifiers of mains legs whose voltage sensor exists: kept without a voltage.
+KNOWN_VOLTAGE_IDS: set[str] = set()
+# Day/month channel identifiers whose energy sensor already exists in the entity
+# registry: kept (showing the restored value) when Emporia's data has no value.
+KNOWN_ENERGY_IDS: set[str] = set()
 
 # The one limit for every kind of failure: the last values are kept through this many
 # consecutive polls without a good result, and are unavailable from the next one.
@@ -146,6 +158,43 @@ async def _async_discover_devices(
     if not devices:
         devices = await loop.run_in_executor(None, vue.get_devices)
     return devices
+
+
+async def async_refresh_channel_has_data(
+    vue: PyEmVue, loop: asyncio.AbstractEventLoop
+) -> None:
+    """Pick up channels that Emporia now reports as having data.
+
+    Emporia turns has_data off slowly (an hour or more after a CT was removed in our
+    tests), so it is used only to add channels, never to judge that one has stopped.
+    If the device list cannot be read, nothing changes.
+    """
+    if not hasattr(vue, "get_devices_v1"):
+        return
+    try:
+        devices = await loop.run_in_executor(None, vue.get_devices_v1)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Could not re-read Emporia channel status: %s", err)
+        return
+    reported: dict[tuple[int, str], bool] = {}
+    for device in devices or []:
+        for channel in device.channels or []:
+            flag = getattr(channel, "has_data", None)
+            if isinstance(flag, bool):
+                reported[(device.device_gid, channel.channel_num)] = flag
+    for gid, info in DEVICE_INFORMATION.items():
+        for channel in info.channels:
+            key = (gid, channel.channel_num)
+            if channel.channel_num == "1,2,3" or not reported.get(key):
+                continue
+            if channel.has_data is False:
+                channel.has_data = True
+                CHANNELS_STARTED_REPORTING.add(key)
+                _LOGGER.debug(
+                    "Emporia reports device %s channel %s has data; adding it",
+                    gid,
+                    channel.channel_num,
+                )
 
 
 def channel_num_from_channel_id(channel_id: str) -> str:
@@ -654,6 +703,64 @@ def async_setup_device_registry(
             )
 
 
+def keep_known_power_channels(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    device_info_map: dict[int, VueDevice],
+) -> None:
+    """Keep channels that already have a power or voltage sensor.
+
+    Such a channel was reporting before (its sensor is in the entity registry). If it
+    is not reporting now, treat it as active so its entities are created and not
+    pruned; there is no reading to keep, so the sensor is unavailable until one
+    arrives. Channels with no sensor in the registry (empty ports, unused legs) are
+    left alone, so no dummy entities are created.
+    """
+    prefix = "sensor.emporia_vue.instant."
+    registry_ids = [
+        entity.unique_id
+        for entity in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+    ]
+    known: set[str] = {
+        uid[len(prefix):] for uid in registry_ids if uid.startswith(prefix)
+    }
+    voltage_prefix = "sensor.emporia_vue.voltage."
+    known_voltage: set[str] = {
+        uid[len(voltage_prefix):]
+        for uid in registry_ids
+        if uid.startswith(voltage_prefix)
+    }
+    for scale in (Scale.DAY.value, Scale.MONTH.value):
+        energy_prefix = f"sensor.emporia_vue.{scale}."
+        KNOWN_ENERGY_IDS.update(
+            f"{uid[len(energy_prefix):]}-{scale}"
+            for uid in registry_ids
+            if uid.startswith(energy_prefix)
+        )
+    kept: list[str] = []
+    for device in device_info_map.values():
+        for channel in device.channels or []:
+            channel_key = f"{device.device_gid}-{channel.channel_num}"
+            identifier = make_channel_id(channel, Scale.MINUTE.value)
+            is_known = False
+            if channel_key in known_voltage:
+                KNOWN_VOLTAGE_IDS.add(identifier)
+                READINGS.await_first(VOLTAGE_KEY + identifier)
+                is_known = True
+            if channel_key in known and not never_has_minute_usage(channel):
+                READINGS.await_first(USAGE_KEY + identifier)
+                is_known = True
+            if not is_known or channel.has_data is not False:
+                continue
+            channel.has_data = True
+            kept.append(channel_key)
+    if kept:
+        _LOGGER.info(
+            "Keeping sensors without data, unavailable until a reading arrives: %s",
+            ", ".join(kept),
+        )
+
+
 def async_prune_stale_devices(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -805,7 +912,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     DEVICE_INFORMATION = {}
     LAST_DAY_INTEGRATED_MINUTE.clear()
     LAST_MONTH_INTEGRATED_MINUTE.clear()
+    CHANNELS_STARTED_REPORTING.clear()
     READINGS.clear()
+    KNOWN_VOLTAGE_IDS.clear()
+    KNOWN_ENERGY_IDS.clear()
+    global LAST_HAS_DATA_REFRESH
+    LAST_HAS_DATA_REFRESH = datetime.now(UTC)
     LEGACY_CHANNEL_MAP.clear()
     LEGACY_CHANNEL_MAP_LOADED.clear()
     LEGACY_UNMAPPED_LOGGED.clear()
@@ -899,6 +1011,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         await _async_refresh_sites()
 
+        # Channels Emporia flags has_data=False but whose power sensor already exists
+        # (a CT pulled before this start) keep their entities: power starts unavailable.
+        keep_known_power_channels(hass, entry, DEVICE_INFORMATION)
+
         # Safely prune stale uncustomized dummy CT circuit devices from Device Registry
         async_prune_stale_devices(hass, entry, DEVICE_INFORMATION)
 
@@ -907,17 +1023,37 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         async_register_device_registry_listener(hass, entry)
 
+        async def _async_maybe_refresh_has_data() -> None:
+            """Re-read Emporia's has_data flags every HAS_DATA_REFRESH_INTERVAL."""
+            global LAST_HAS_DATA_REFRESH
+            now = datetime.now(UTC)
+            if (
+                LAST_HAS_DATA_REFRESH is not None
+                and now - LAST_HAS_DATA_REFRESH < HAS_DATA_REFRESH_INTERVAL
+            ):
+                return
+            LAST_HAS_DATA_REFRESH = now
+            await async_refresh_channel_has_data(vue, asyncio.get_running_loop())
+
+        def _async_sync_channels_that_started_reporting() -> None:
+            """Register circuit devices for channels that began reporting after setup."""
+            if CHANNELS_STARTED_REPORTING:
+                CHANNELS_STARTED_REPORTING.clear()
+                async_setup_device_registry(hass, entry, DEVICE_INFORMATION)
+
         async def async_update_data_1min() -> dict:
             """Fetch data from API endpoint at a 1 minute interval.
 
             This is the place to pre-process the data to lookup tables
             so entities can quickly look up their data.
             """
+            await _async_maybe_refresh_has_data()
             try:
                 data: dict = await update_sensors(vue, [Scale.MINUTE.value])
             except UpdateFailed:
                 expire_minute_readings(datetime.now(UTC))
                 raise
+            _async_sync_channels_that_started_reporting()
             # store this, then have the daily sensors pull from it and integrate
             # then the daily can "true up" hourly (or more frequent) in case it's incorrect
             if data:
@@ -928,11 +1064,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         async def async_update_day_sensors() -> dict:
             global LAST_DAY_UPDATE
             global LAST_DAY_DATA
+            await _async_maybe_refresh_has_data()
             now: datetime = datetime.now(UTC)
             if not LAST_DAY_UPDATE or (now - LAST_DAY_UPDATE) > timedelta(minutes=15):
                 _LOGGER.info("Updating day sensors")
                 LAST_DAY_UPDATE = now
                 updated_day_data = await update_sensors(vue, [Scale.DAY.value])
+                _async_sync_channels_that_started_reporting()
                 apply_api_update_debounce(updated_day_data, LAST_DAY_DATA, "day")
                 LAST_DAY_DATA = updated_day_data
             else:
@@ -970,6 +1108,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         async def async_update_month_sensors() -> dict:
             global LAST_MONTH_UPDATE
             global LAST_MONTH_DATA
+            await _async_maybe_refresh_has_data()
             now: datetime = datetime.now(UTC)
             if not LAST_MONTH_UPDATE or (now - LAST_MONTH_UPDATE) > timedelta(
                 minutes=30
@@ -977,6 +1116,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 _LOGGER.info("Updating month sensors")
                 LAST_MONTH_UPDATE = now
                 updated_month_data = await update_sensors(vue, [Scale.MONTH.value])
+                _async_sync_channels_that_started_reporting()
                 apply_api_update_debounce(
                     updated_month_data,
                     LAST_MONTH_DATA,
@@ -2103,8 +2243,24 @@ async def parse_flattened_usage_data(
         for info_channel in info.channels:
             identifier: str = make_channel_id(info_channel, scale)
             if info_channel.has_data is False:
-                unused_data.pop(identifier, None)
-                continue
+                reported = flattened_data.get(identifier)
+                if reported is None or reported.usage is None:
+                    # A mains leg reports only voltage.
+                    reported = (flattened_voltage or {}).get(identifier)
+                if reported is None or reported.usage is None:
+                    unused_data.pop(identifier, None)
+                    continue
+                # Emporia returns usage only for channels it considers active, so a
+                # channel that was has_data=False at setup (a loose or newly added
+                # CT) and now has a reading has started reporting. Treat it as active
+                # from now on instead of waiting for a reload.
+                _LOGGER.info(
+                    "Device %s channel %s started reporting; adding it",
+                    gid,
+                    info_channel.channel_num,
+                )
+                info_channel.has_data = True
+                CHANNELS_STARTED_REPORTING.add((gid, info_channel.channel_num))
             channel_num = info_channel.channel_num
             channel: VueDeviceChannelUsage | None = flattened_data.get(identifier)
             if not channel:
@@ -2150,7 +2306,6 @@ async def parse_flattened_usage_data(
             # last minute's usage every minute until the next API refresh).
             estimated: bool = raw_usage is None
             no_reading = False
-            fixed_usage: float | None
             if raw_usage is None:
                 fixed_usage = handle_none_usage(scale, identifier, reset_datetime)
                 if scale == Scale.MINUTE.value and READINGS.is_expired(
@@ -2158,11 +2313,22 @@ async def parse_flattened_usage_data(
                 ):
                     no_reading, fixed_usage = True, None
                 elif fixed_usage is None:
-                    # The split-phase mains legs carry only voltage, never usage.
+                    # The split-phase mains legs never carry usage; they exist for
+                    # their voltage, which comes from a separate request. Keep them
+                    # (usage stays None and is never integrated) so the voltage
+                    # sensors still get their reading.
                     if (
-                        channel_voltage is None
-                        or channel_num not in SPLIT_PHASE_MAINS_CHANNELS
+                        scale in (Scale.DAY.value, Scale.MONTH.value)
+                        and identifier in KNOWN_ENERGY_IDS
                     ):
+                        # An existing energy sensor with no value from Emporia (e.g. a
+                        # CT out since before a restart): keep it; it shows its
+                        # restored value for the same period until Emporia sends one.
+                        pass
+                    elif (
+                        channel_voltage is None
+                        and identifier not in KNOWN_VOLTAGE_IDS
+                    ) or channel_num not in SPLIT_PHASE_MAINS_CHANNELS:
                         continue
                 elif channel is not None:
                     _LOGGER.info(
@@ -2193,6 +2359,7 @@ async def parse_flattened_usage_data(
                 "timestamp": local_time,
                 "estimated": estimated,
                 "no_reading": no_reading,
+                "known_voltage": identifier in KNOWN_VOLTAGE_IDS,
             }
     if unused_data:
         # unused_data is not json serializable because VueDeviceChannelUsage
@@ -2434,6 +2601,7 @@ def resolve_voltage(
     if voltage is None and not READINGS.is_tracked(key):
         return None
     if voltage is not None:
+        KNOWN_VOLTAGE_IDS.add(identifier)
         voltage = float(voltage)
     if _record_reading(key, voltage, poll, voltage_time, gid, channel_num, "voltage"):
         return voltage
@@ -2652,6 +2820,19 @@ def apply_api_update_debounce(
                     updated_usage,
                 )
                 updated["usage"] = bounded_usage
+
+
+def never_has_minute_usage(channel: VueDeviceChannel) -> bool:
+    """Return whether Emporia by design sends no usage for this channel.
+
+    The split-phase mains legs carry only voltage, and the member ports of a merged
+    circuit (parent_channel_id Merged_NNN in Emporia's device list) are reported
+    through the merged circuit. So a reading is never expected from them.
+    """
+    if channel.channel_num in ("Mains_A", "Mains_B", "Mains_C"):
+        return True
+    parent = getattr(channel, "parent_channel_id", None)
+    return isinstance(parent, str) and parent.startswith("Merged_")
 
 
 def should_integrate_sample(data: dict[str, Any]) -> bool:

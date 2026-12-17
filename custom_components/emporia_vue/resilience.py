@@ -34,6 +34,7 @@ class _Reading:
         self.good = False
         self.reported = False
         self.missed = 0
+        self.awaiting_first = False
 
 
 class ReadingTracker:
@@ -74,6 +75,7 @@ class ReadingTracker:
             item.reading_time = answer_time
             item.reported = True
             item.missed = 0
+            item.awaiting_first = False
         else:
             item.missed += 1
         return item.good
@@ -91,17 +93,21 @@ class ReadingTracker:
             item.answer_time is None or answer_time <= item.answer_time
         )
 
+    def await_first(self, key: str) -> None:
+        """Expect a reading from an item that has none to keep (after a restart)."""
+        self._items.setdefault(key, _Reading()).awaiting_first = True
+
     def is_tracked(self, key: str) -> bool:
-        """Return whether the item has ever reported."""
+        """Return whether the item has reported, or is expected to."""
         item = self._items.get(key)
-        return item is not None and item.reported
+        return item is not None and (item.reported or item.awaiting_first)
 
     def is_expired(self, key: str) -> bool:
         """Return whether the item has no reading left to show."""
         item = self._items.get(key)
         if item is None:
             return False
-        return item.missed > self._tolerated()
+        return item.awaiting_first or item.missed > self._tolerated()
 
     def missed(self, key: str) -> int:
         """Return the consecutive polls without a good reading."""

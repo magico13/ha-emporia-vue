@@ -67,6 +67,7 @@ def _clean():
             emporia.LAST_DAY_DATA,
             emporia.LAST_MONTH_DATA,
             emporia.READINGS,
+            emporia.KNOWN_VOLTAGE_IDS,
         ):
             store.clear()
         emporia.LAST_DAY_UPDATE = None
@@ -426,6 +427,53 @@ async def test_a_repeated_answer_is_not_added_to_energy_twice(house):
     before = house.energy()
     await house.poll(answer(time=NOW + timedelta(minutes=1)))
     assert house.energy() == before
+
+
+@pytest.mark.parametrize(
+    ("bad_answer", "lost"),
+    [
+        (answer(power=OVEN_GONE), {"2 oven"}),
+        (answer(volts={2: {"Mains_A": "gone"}}), {"2 A"}),
+        (answer(power={2: None}, volts={2: None}), VUE2),
+        (answer(volts=FAIL), VOLTS),
+    ],
+    ids=["circuit", "main_leg", "vue", "voltage_call"],
+)
+@pytest.mark.parametrize("flagged", [True, False], ids=["has_data", "no_data"])
+async def test_restart_while_readings_are_missing(house, bad_answer, lost, flagged):
+    """No value to keep after a restart: unavailable at once, but not abandoned."""
+    await house.start()
+    house.cloud.answer = bad_answer
+    if not flagged:  # Emporia has turned the channels' has_data flags off
+        names = {"main": "1,2,3", "oven": "5", "A": "Mains_A", "B": "Mains_B"}
+        gone = {(int(item[0]), names[item[2:]]) for item in lost}
+        for device in house.cloud.devices:
+            for channel in device.channels:
+                if (device.device_gid, channel.channel_num) in gone:
+                    channel.has_data = False
+    await house.restart()
+    assert house.unavailable() == lost
+    registry = er.async_get(house.hass)
+    for entity in er.async_entries_for_config_entry(registry, house.entry.entry_id):
+        state = house.hass.states.get(entity.entity_id)
+        assert state is not None, entity.entity_id
+        assert not state.attributes.get("restored"), entity.entity_id  # still provided
+    await house.poll()
+    assert house.unavailable() == lost
+    await house.poll(answer())
+    assert house.unavailable() == set()
+
+
+async def test_a_leg_with_no_voltage_yet_gets_a_sensor_when_it_reports(house):
+    """A leg that never reported has no sensor; its first voltage adds one."""
+    for channel in house.cloud.devices[1].channels:
+        if channel.channel_num == "Mains_A":
+            channel.has_data = False
+    house.cloud.answer = answer(volts={2: {"Mains_A": "gone"}})
+    await house.start()
+    assert house.readings()["2 A"] is None
+    await house.poll(answer())
+    assert house.readings()["2 A"] == "118.0"
 
 
 @pytest.mark.parametrize(
