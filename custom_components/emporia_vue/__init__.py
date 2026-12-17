@@ -67,7 +67,7 @@ from .const import (
     SYNC_CIRCUIT_NAMES,
     VUE_DATA,
 )
-from .resilience import TolerantUpdateMethod, is_newer_sample
+from .resilience import ReadingTracker, TolerantUpdateMethod, is_newer_sample
 
 apply_cognito_compat()
 
@@ -98,7 +98,19 @@ LAST_MONTH_UPDATE: datetime | None = None
 LAST_MONTH_INTEGRATED_MINUTE: dict[str, datetime] = {}
 INVERT_SOLAR: bool = True
 
+# The one limit for every kind of failure: the last values are kept through this many
+# consecutive polls without a good result, and are unavailable from the next one.
 TOLERATED_UPDATE_FAILURES = 2
+
+# Circuit power, mains voltage, charger details and excess solar, each counted alone.
+READINGS = ReadingTracker(lambda: TOLERATED_UPDATE_FAILURES)
+# Sensors that became unavailable (True) or came back (False) in the current poll.
+READING_CHANGES: dict[bool, list[str]] = {}
+USAGE_KEY = "usage:"
+VOLTAGE_KEY = "voltage:"
+CHARGER_KEY = "charger:"
+EXCESS_MONITORS_KEY = "excess_monitors"
+EXCESS_DEVICE_KEY = "excess_device:"
 
 # When the v1 usage call fails, fetch_device_usages falls back to the legacy usage
 # API, which numbers some channels differently (a merged circuit is "97" there and
@@ -793,6 +805,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     DEVICE_INFORMATION = {}
     LAST_DAY_INTEGRATED_MINUTE.clear()
     LAST_MONTH_INTEGRATED_MINUTE.clear()
+    READINGS.clear()
     LEGACY_CHANNEL_MAP.clear()
     LEGACY_CHANNEL_MAP_LOADED.clear()
     LEGACY_UNMAPPED_LOGGED.clear()
@@ -900,7 +913,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             This is the place to pre-process the data to lookup tables
             so entities can quickly look up their data.
             """
-            data: dict = await update_sensors(vue, [Scale.MINUTE.value])
+            try:
+                data: dict = await update_sensors(vue, [Scale.MINUTE.value])
+            except UpdateFailed:
+                expire_minute_readings(datetime.now(UTC))
+                raise
             # store this, then have the daily sensors pull from it and integrate
             # then the daily can "true up" hourly (or more frequent) in case it's incorrect
             if data:
@@ -1076,17 +1093,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             for device in DEVICE_INFORMATION.values()
         )
 
-        # Last good excess-solar results, kept for up to TOLERATED_UPDATE_FAILURES
-        # polls when those fetches fail while the rest of the status poll succeeds.
-        excess_hold: dict[str, Any] = {
-            "monitors": None,
-            "monitors_misses": 0,
-            "by_device_id": {},
-            "misses": {},
-        }
+        coordinator_device_status = None
 
         async def async_update_device_status() -> dict[str, Any]:
             """Fetch device status (outlets and chargers)."""
+            poll = datetime.now(UTC)
+            previous: dict[str, Any] = (
+                coordinator_device_status.data or {}
+                if coordinator_device_status is not None
+                else {}
+            )
             try:
                 data: dict[str, Any] = {}
                 outlets: list[OutletDevice]
@@ -1101,61 +1117,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 if (outlets or chargers) and hasattr(
                     vue, "get_excess_generation_monitors"
                 ):
-                    try:
-                        excess_monitors = await hass.async_add_executor_job(
-                            vue.get_excess_generation_monitors
-                        )
-                        excess_hold["monitors"] = excess_monitors
-                        excess_hold["monitors_misses"] = 0
-                        if excess_monitors and excess_monitors.monitors:
-                            for mon in excess_monitors.monitors:
-                                try:
-                                    em_eg = await hass.async_add_executor_job(
-                                        vue.get_excess_generation, mon.device_id
-                                    )
-                                    if em_eg:
-                                        excess_solar_by_device_id[mon.device_id] = em_eg
-                                        excess_hold["by_device_id"][mon.device_id] = (
-                                            em_eg
-                                        )
-                                        excess_hold["misses"][mon.device_id] = 0
-                                except Exception as err:  # noqa: BLE001
-                                    _LOGGER.debug(
-                                        "Failed to fetch excess generation for monitor %s: %s",
-                                        mon.device_id,
-                                        err,
-                                    )
-                                    misses = excess_hold["misses"].get(mon.device_id, 0)
-                                    held = excess_hold["by_device_id"].get(
-                                        mon.device_id
-                                    )
-                                    if held is not None and (
-                                        misses < TOLERATED_UPDATE_FAILURES
-                                    ):
-                                        excess_hold["misses"][mon.device_id] = (
-                                            misses + 1
-                                        )
-                                        excess_solar_by_device_id[mon.device_id] = held
-                                    else:
-                                        excess_hold["by_device_id"].pop(
-                                            mon.device_id, None
-                                        )
-                    except Exception as err:  # noqa: BLE001
-                        _LOGGER.debug(
-                            "Failed to fetch excess generation monitors: %s",
-                            err,
-                        )
-                        if excess_hold["monitors"] is not None and (
-                            excess_hold["monitors_misses"] < TOLERATED_UPDATE_FAILURES
-                        ):
-                            excess_hold["monitors_misses"] += 1
-                            excess_monitors = excess_hold["monitors"]
-                            excess_solar_by_device_id = dict(
-                                excess_hold["by_device_id"]
-                            )
-                        else:
-                            excess_hold["monitors"] = None
-                            excess_hold["by_device_id"] = {}
+                    excess_monitors, excess_solar_by_device_id = (
+                        await async_fetch_excess_solar(hass, vue, poll)
+                    )
 
                 data["excess_monitors"] = excess_monitors
                 data["excess_solar_by_device_id"] = excess_solar_by_device_id
@@ -1171,31 +1135,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         charger.excess_solar_by_device_id = excess_solar_by_device_id
                         charger.evse_control = None
                         if hasattr(vue, "get_evse_control"):
-                            dev_id = resolve_charger_device_id(
-                                DEVICE_INFORMATION.get(charger.device_gid),
+                            await async_fetch_charger_details(
+                                hass,
+                                vue,
                                 charger,
-                                charger.device_gid,
+                                previous.get(str(charger.device_gid)),
+                                poll,
                             )
-                            try:
-                                charger.evse_control = (
-                                    await hass.async_add_executor_job(
-                                        vue.get_evse_control, dev_id
-                                    )
-                                )
-                            except Exception as err:  # noqa: BLE001
-                                _LOGGER.debug(
-                                    "Failed to fetch EVSE control status for %s: %s",
-                                    dev_id,
-                                    err,
-                                )
                         data[str(charger.device_gid)] = charger
                 return data
             except Exception as err:
+                expire_status_readings(previous, poll)
                 raise UpdateFailed(
                     f"Error communicating with Emporia API: {err}"
                 ) from err
 
-        coordinator_device_status = None
         if has_controllable_devices:
             # The status stream also updates this coordinator's data, so a tolerated
             # failure keeps the current data rather than the last poll's result.
@@ -1401,6 +1355,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                             ),
                                         )
                                         charger_dev.evse_control = ctrl
+                                        charger_dev.details_unavailable = False
+                                        READINGS.record(
+                                            f"{CHARGER_KEY}{charger_dev.device_gid}",
+                                            ctrl,
+                                            datetime.now(UTC),
+                                        )
                                 except Exception as err:  # noqa: BLE001
                                     _LOGGER.debug(
                                         "Failed to refresh EVSE control telemetry for %s: %s",
@@ -2056,6 +2016,7 @@ async def update_sensors(vue: PyEmVue, scales: list[str]) -> dict:
             if usage_dict:
                 flattened, data_time = flatten_usage_data(usage_dict, scale)
                 flattened_voltage: dict[str, VueDeviceChannelUsage] = {}
+                voltage_time: datetime | None = None
                 if scale == Scale.MINUTE.value and hasattr(
                     vue, "get_device_list_usage_v1"
                 ):
@@ -2070,7 +2031,7 @@ async def update_sensors(vue: PyEmVue, scales: list[str]) -> dict:
                             Unit.VOLTS,
                         )
                         if voltage_dict:
-                            flattened_voltage, _ = flatten_usage_data(
+                            flattened_voltage, voltage_time = flatten_usage_data(
                                 voltage_dict, scale
                             )
                     except Exception as err:  # noqa: BLE001
@@ -2083,10 +2044,12 @@ async def update_sensors(vue: PyEmVue, scales: list[str]) -> dict:
                     utcnow,
                     data_time,
                     flattened_voltage,
+                    voltage_time,
                 )
             else:
                 raise UpdateFailed(f"No channels found during update for scale {scale}")
 
+        log_reading_changes()
         return data
     except Exception as err:
         _LOGGER.debug("Error communicating with Emporia API", exc_info=True)
@@ -2121,6 +2084,7 @@ async def parse_flattened_usage_data(
     requested_time: datetime,
     data_time: datetime,
     flattened_voltage: dict[str, VueDeviceChannelUsage] | None = None,
+    voltage_time: datetime | None = None,
 ) -> None:
     """Loop through the device list and find the corresponding update data."""
     unused_data: dict[str, VueDeviceChannelUsage] = flattened_data.copy()
@@ -2163,36 +2127,52 @@ async def parse_flattened_usage_data(
                     scale == Scale.MONTH.value,
                 )
 
-            # Fix the usage if we got None
-            # Use the last value if we have it, otherwise use zero
-            fixed_usage: float = channel.usage if channel else 0.0
+            # No reading (the channel is missing or its usage is null) keeps the last
+            # value; see ReadingTracker for how long.
+            raw_usage = channel.usage if channel is not None else None
+            channel_voltage: float | None = None
+            if scale == Scale.MINUTE.value:
+                channel_voltage = resolve_voltage(
+                    identifier,
+                    (flattened_voltage or {}).get(identifier),
+                    requested_time,
+                    voltage_time,
+                    gid,
+                    channel_num,
+                )
+                if not record_usage_reading(
+                    identifier, raw_usage, requested_time, data_time, gid, channel_num
+                ):
+                    raw_usage = None
             # A substituted value is not a measurement: it must not be integrated into
             # the day/month totals (an offline device would otherwise keep adding its
             # last minute's usage every minute until the next API refresh).
-            estimated: bool = channel is None or fixed_usage is None
-            if fixed_usage is None:
-                fixed_usage = handle_none_usage(scale, identifier)
-                _LOGGER.info(
-                    "Got None usage for device %s channel %s scale %s and timestamp %s. "
-                    "Instead using a value of %s",
-                    gid,
-                    channel_num,
-                    scale,
-                    local_time.isoformat(),
-                    fixed_usage,
+            estimated: bool = raw_usage is None
+            no_reading = False
+            fixed_usage: float | None
+            if raw_usage is None:
+                fixed_usage = handle_none_usage(scale, identifier, reset_datetime)
+                if scale == Scale.MINUTE.value and READINGS.is_expired(
+                    USAGE_KEY + identifier
+                ):
+                    no_reading, fixed_usage = True, None
+                elif channel is not None:
+                    _LOGGER.info(
+                        "Got None usage for device %s channel %s scale %s and timestamp %s. "
+                        "Instead using a value of %s",
+                        gid,
+                        channel_num,
+                        scale,
+                        local_time.isoformat(),
+                        fixed_usage,
+                    )
+            else:
+                # Only a new reading needs its sign fixed; a kept one already has it.
+                bidirectional = "bidirectional" in info_channel.type.lower()
+                is_solar = info_channel.channel_type_gid == 13
+                fixed_usage = fix_usage_sign(
+                    channel_num, raw_usage, bidirectional, is_solar, INVERT_SOLAR
                 )
-
-            bidirectional = "bidirectional" in info_channel.type.lower()
-            is_solar = info_channel.channel_type_gid == 13
-            fixed_usage = fix_usage_sign(
-                channel_num, fixed_usage, bidirectional, is_solar, INVERT_SOLAR
-            )
-
-            channel_voltage: float | None = None
-            if flattened_voltage and identifier in flattened_voltage:
-                v_chan = flattened_voltage[identifier]
-                if v_chan.usage is not None:
-                    channel_voltage = float(v_chan.usage)
 
             data[identifier] = {
                 "device_gid": gid,
@@ -2204,6 +2184,7 @@ async def parse_flattened_usage_data(
                 "reset": reset_datetime,
                 "timestamp": local_time,
                 "estimated": estimated,
+                "no_reading": no_reading,
             }
     if unused_data:
         # unused_data is not json serializable because VueDeviceChannelUsage
@@ -2227,6 +2208,7 @@ async def parse_flattened_usage_data(
                 requested_time,
                 data_time,
                 flattened_voltage,
+                voltage_time,
             )
 
 
@@ -2409,21 +2391,204 @@ def determine_reset_datetime(
     return reset_datetime
 
 
-def handle_none_usage(scale: str, identifier: str):
-    """Handle the case of the usage being None by using the previous value or zero."""
-    if (
-        scale is Scale.MINUTE.value
-        and identifier in LAST_MINUTE_DATA
-        and "usage" in LAST_MINUTE_DATA[identifier]
+def record_usage_reading(
+    identifier: str,
+    usage: float | None,
+    poll: datetime,
+    data_time: datetime,
+    gid: int,
+    channel_num: str,
+) -> bool:
+    """Record a poll's usage for a channel; return whether it is a good reading.
+
+    Channels that have never reported are not counted.
+    """
+    key = USAGE_KEY + identifier
+    if usage is None and not READINGS.is_tracked(key):
+        return False
+    return _record_reading(key, usage, poll, data_time, gid, channel_num, "power")
+
+
+def resolve_voltage(
+    identifier: str,
+    reported: VueDeviceChannelUsage | None,
+    poll: datetime,
+    voltage_time: datetime | None,
+    gid: int,
+    channel_num: str,
+) -> float | None:
+    """Return the voltage to show for a channel, or None if it has none."""
+    key = VOLTAGE_KEY + identifier
+    voltage = reported.usage if reported is not None else None
+    if voltage is None and not READINGS.is_tracked(key):
+        return None
+    if voltage is not None:
+        voltage = float(voltage)
+    if _record_reading(key, voltage, poll, voltage_time, gid, channel_num, "voltage"):
+        return voltage
+    return READINGS.held_value(key)
+
+
+def _record_reading(
+    key: str,
+    value: float | None,
+    poll: datetime,
+    answer_time: datetime | None,
+    gid: int,
+    channel_num: str,
+    what: str,
+) -> bool:
+    """Record a reading and note when its sensor becomes unavailable or recovers."""
+    was_expired = READINGS.is_expired(key)
+    good = READINGS.record(key, value, poll, answer_time)
+    expired = READINGS.is_expired(key)
+    has_sensor = what == "power" or channel_num in SPLIT_PHASE_MAINS_CHANNELS
+    if expired != was_expired and has_sensor:
+        READING_CHANGES.setdefault(expired, []).append(f"{gid} {channel_num} {what}")
+    return good
+
+
+def log_reading_changes() -> None:
+    """Log the sensors that this poll made unavailable or brought back, in one line each."""
+    for expired, message in (
+        (True, "No reading from Emporia in %s polls; unavailable until one arrives (%s): %s"),
+        (False, "Reporting again after more than %s missed polls (%s): %s"),
     ):
-        return LAST_MINUTE_DATA[identifier]["usage"]
-    if (
-        scale is Scale.DAY.value
-        and identifier in LAST_DAY_DATA
-        and "usage" in LAST_DAY_DATA[identifier]
-    ):
-        return LAST_DAY_DATA[identifier]["usage"]
-    return 0
+        if changes := READING_CHANGES.pop(expired, None):
+            polls = TOLERATED_UPDATE_FAILURES + (1 if expired else 0)
+            _LOGGER.info(message, polls, len(changes), ", ".join(changes))
+
+
+def expire_minute_readings(poll: datetime) -> None:
+    """Count a failed minute request against every circuit and mains leg.
+
+    The last data is kept while the failure is tolerated, so a channel that had
+    already missed polls for another reason can run out before the request does.
+    """
+    READINGS.miss_all(poll, USAGE_KEY)
+    READINGS.miss_all(poll, VOLTAGE_KEY)
+    for identifier, channel_data in LAST_MINUTE_DATA.items():
+        if READINGS.is_expired(USAGE_KEY + identifier):
+            channel_data.update(usage=None, no_reading=True, estimated=True)
+        if READINGS.is_expired(VOLTAGE_KEY + identifier):
+            channel_data["voltage"] = None
+
+
+async def async_fetch_excess_solar(
+    hass: HomeAssistant, vue: PyEmVue, poll: datetime
+) -> tuple[Any, dict[str, Any]]:
+    """Fetch excess-solar settings, keeping the last ones through brief failures."""
+    try:
+        monitors = await hass.async_add_executor_job(vue.get_excess_generation_monitors)
+        # In a tuple: "no monitors" (None) is an answer, not a failure.
+        READINGS.record(EXCESS_MONITORS_KEY, (monitors,), poll)
+        listed = {mon.device_id for mon in getattr(monitors, "monitors", None) or []}
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Failed to fetch excess generation monitors: %s", err)
+        READINGS.record(EXCESS_MONITORS_KEY, None, poll)
+        READINGS.miss_all(poll, EXCESS_DEVICE_KEY)
+        held = READINGS.held_value(EXCESS_MONITORS_KEY)
+        if held is None:
+            return None, {}
+        monitors = held[0]
+        listed = {mon.device_id for mon in getattr(monitors, "monitors", None) or []}
+    else:
+        for device_id in listed:
+            settings = None
+            try:
+                settings = await hass.async_add_executor_job(
+                    vue.get_excess_generation, device_id
+                )
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug(
+                    "Failed to fetch excess generation for monitor %s: %s",
+                    device_id,
+                    err,
+                )
+            READINGS.record(EXCESS_DEVICE_KEY + device_id, settings or None, poll)
+    by_device_id = {
+        device_id: settings
+        for device_id in listed
+        if (settings := READINGS.held_value(EXCESS_DEVICE_KEY + device_id)) is not None
+    }
+    return monitors, by_device_id
+
+
+async def async_fetch_charger_details(
+    hass: HomeAssistant,
+    vue: PyEmVue,
+    charger: EVSEDevice,
+    previous: EVSEDevice | None,
+    poll: datetime,
+) -> None:
+    """Fetch a charger's session details, keeping the last ones through brief failures.
+
+    With no vehicle plugged in Emporia still answers, with the session fields empty,
+    so an error or an empty answer is always a failure and never an ended session.
+    """
+    dev_id = resolve_charger_device_id(
+        DEVICE_INFORMATION.get(charger.device_gid), charger, charger.device_gid
+    )
+    details = None
+    try:
+        details = await hass.async_add_executor_job(vue.get_evse_control, dev_id)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Failed to fetch EVSE control status for %s: %s", dev_id, err)
+    key = f"{CHARGER_KEY}{charger.device_gid}"
+    if not READINGS.record(key, details, poll):
+        details = READINGS.held_value(key)
+        if details is not None:
+            # The status stream may have updated the details since they were fetched.
+            details = getattr(previous, "evse_control", None) or details
+    charger.evse_control = details
+    charger.details_unavailable = details is None
+
+
+def expire_status_readings(data: dict[str, Any], poll: datetime) -> None:
+    """Count a failed status request against charger details and excess solar."""
+    for prefix in (CHARGER_KEY, EXCESS_MONITORS_KEY, EXCESS_DEVICE_KEY):
+        READINGS.miss_all(poll, prefix)
+    monitors_expired = READINGS.is_expired(EXCESS_MONITORS_KEY)
+    expired_ids = [
+        key[len(EXCESS_DEVICE_KEY) :]
+        for key in READINGS.keys(EXCESS_DEVICE_KEY)
+        if monitors_expired or READINGS.is_expired(key)
+    ]
+    for holder in data.values():
+        if isinstance(holder, EVSEDevice) and READINGS.is_expired(
+            f"{CHARGER_KEY}{holder.device_gid}"
+        ):
+            holder.evse_control = None
+            holder.details_unavailable = True
+        by_device_id = getattr(holder, "excess_solar_by_device_id", None)
+        if isinstance(by_device_id, dict):
+            for device_id in expired_ids:
+                by_device_id.pop(device_id, None)
+        if monitors_expired and hasattr(holder, "excess_monitors"):
+            holder.excess_monitors = None
+    if monitors_expired and "excess_monitors" in data:
+        data["excess_monitors"] = None
+
+
+def handle_none_usage(
+    scale: str, identifier: str, reset_datetime: datetime | None = None
+) -> float:
+    """Handle the case of the usage being None by using the previous value or zero.
+
+    A day or month total is kept only within its own period.
+    """
+    previous_by_scale = {
+        Scale.MINUTE.value: LAST_MINUTE_DATA,
+        Scale.DAY.value: LAST_DAY_DATA,
+        Scale.MONTH.value: LAST_MONTH_DATA,
+    }
+    previous = previous_by_scale.get(scale, {}).get(identifier)
+    if previous is None or previous.get("usage") is None:
+        return 0
+    previous_reset = previous.get("reset")
+    if reset_datetime and previous_reset and previous_reset < reset_datetime:
+        return 0
+    return previous["usage"]
 
 
 def apply_api_update_debounce(

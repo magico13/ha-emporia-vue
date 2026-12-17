@@ -6,7 +6,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from time import monotonic
-from typing import Generic, TypeVar, cast
+from typing import Any, Generic, TypeVar, cast
 
 _DataT = TypeVar("_DataT")
 _MISSING = object()
@@ -20,6 +20,114 @@ def is_newer_sample(
     """Return whether a minute sample is newer than the last integrated one."""
     previous_timestamp = integrated_samples.get(identifier)
     return previous_timestamp is None or timestamp > previous_timestamp
+
+
+class _Reading:
+    """The last reading of one item and the polls missed since."""
+
+    def __init__(self) -> None:
+        """Start with nothing reported and nothing missed."""
+        self.value: Any = None
+        self.reading_time: datetime | None = None
+        self.answer_time: datetime | None = None
+        self.poll: object = None
+        self.good = False
+        self.reported = False
+        self.missed = 0
+
+
+class ReadingTracker:
+    """Count consecutive polls without a good reading, separately for each item.
+
+    An item is anything that gets its own reading from a poll: a circuit's power, a
+    mains leg's voltage, a charger's details. It keeps its last reading for as many
+    polls as TolerantUpdateMethod tolerates failures, whatever the reason: the request
+    failed, or the answer left the item out, held no value or repeated an old answer.
+    """
+
+    def __init__(self, tolerated: Callable[[], int]) -> None:
+        """Initialize with a callable returning the number of polls to tolerate."""
+        self._tolerated = tolerated
+        self._items: dict[str, _Reading] = {}
+
+    def record(
+        self,
+        key: str,
+        value: Any,
+        poll: object,
+        answer_time: datetime | None = None,
+    ) -> bool:
+        """Record a poll's result for an item; return whether it is a good reading.
+
+        ``value`` is None when there is no reading. ``poll`` identifies the poll, so
+        an answer that is parsed twice is counted once.
+        """
+        item = self._items.setdefault(key, _Reading())
+        if item.poll is not None and item.poll == poll:
+            return item.good
+        item.poll = poll
+        item.good = value is not None and not self._is_repeat(item, value, answer_time)
+        if answer_time is not None:
+            item.answer_time = answer_time
+        if item.good:
+            item.value = value
+            item.reading_time = answer_time
+            item.reported = True
+            item.missed = 0
+        else:
+            item.missed += 1
+        return item.good
+
+    @staticmethod
+    def _is_repeat(item: _Reading, value: Any, answer_time: datetime | None) -> bool:
+        """Return whether this is an old answer sent again."""
+        if answer_time is None or item.reading_time is None:
+            return False
+        if answer_time == item.reading_time:
+            return bool(value == item.value)
+        # Older than the last reading. Times that went back but advance again are new
+        # readings (a corrected clock), not repeats.
+        return answer_time < item.reading_time and (
+            item.answer_time is None or answer_time <= item.answer_time
+        )
+
+    def is_tracked(self, key: str) -> bool:
+        """Return whether the item has ever reported."""
+        item = self._items.get(key)
+        return item is not None and item.reported
+
+    def is_expired(self, key: str) -> bool:
+        """Return whether the item has no reading left to show."""
+        item = self._items.get(key)
+        if item is None:
+            return False
+        return item.missed > self._tolerated()
+
+    def missed(self, key: str) -> int:
+        """Return the consecutive polls without a good reading."""
+        item = self._items.get(key)
+        return item.missed if item is not None else 0
+
+    def held_value(self, key: str) -> Any:
+        """Return the last reading while it may still be shown, else None."""
+        item = self._items.get(key)
+        if item is None or not item.reported or self.is_expired(key):
+            return None
+        return item.value
+
+    def miss_all(self, poll: object, prefix: str = "") -> None:
+        """Record a failed request: no reading for any tracked item."""
+        for key in [k for k in self._items if k.startswith(prefix)]:
+            if self.is_tracked(key):
+                self.record(key, None, poll)
+
+    def keys(self, prefix: str = "") -> list[str]:
+        """Return the known items, optionally only those starting with prefix."""
+        return [key for key in self._items if key.startswith(prefix)]
+
+    def clear(self) -> None:
+        """Forget every item."""
+        self._items.clear()
 
 
 class TolerantUpdateMethod(Generic[_DataT]):
