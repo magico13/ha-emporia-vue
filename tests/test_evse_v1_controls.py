@@ -301,8 +301,13 @@ async def test_evse_coordinator_device_status_and_service_call(
             assert coord.data["1003"].evse_control.energy_delivered == 18.5
             vue_mock.get_evse_control.assert_called_once_with("MANUF-EVSE-1003")
 
-            # 2. Verify error handling: when get_evse_control raises, update completes cleanly
+            # 2. Verify error handling: when get_evse_control raises, the update completes
+            # cleanly and keeps the last details for two polls
             vue_mock.get_evse_control.side_effect = RuntimeError("API timeout")
+            for _ in range(2):
+                await coord.async_refresh()
+                assert coord.last_update_success is True
+                assert coord.data["1003"].evse_control.energy_delivered == 18.5
             await coord.async_refresh()
             assert coord.last_update_success is True
             assert coord.data["1003"].evse_control is None

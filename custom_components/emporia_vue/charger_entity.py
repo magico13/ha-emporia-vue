@@ -548,7 +548,7 @@ class EmporiaChargerEntity(EmporiaLocationEntityMixin, CoordinatorEntity):
     @property
     def available(self) -> bool:
         """Return True if entity is available."""
-        if self._device is None:
+        if not super().available or self._device is None:
             return False
         charger = (
             self.coordinator.data.get(self._device_gid)
